@@ -65,6 +65,27 @@ ARGBYTES = {
     'SHGetFolderPathW': 20, 'TerminateProcess': 8, 'UnlockFile': 20, 'UnlockFileEx': 20,
     'UnregisterClassA': 8, 'WaitForMultipleObjects': 16, 'WriteConsoleA': 20, 'WriteConsoleW': 20,
     'lstrcmpiW': 8, 'lstrcpynA': 12, '_getdrives': 0,
+    # what Visual C++ 2012 (11.0 / 17.00.61030) x86_amd64 adds
+    'AcquireSRWLockExclusive': 4, 'AcquireSRWLockShared': 4, 'AreFileApisANSI': 0,
+    'CLSIDFromProgID': 8, 'ChangeTimerQueueTimer': 16, 'CoCreateInstance': 20,
+    'CoTaskMemAlloc': 4, 'CoTaskMemFree': 4, 'CoTaskMemRealloc': 8,
+    'CreateHardLinkW': 12, 'CreateTimerQueue': 0, 'CreateTimerQueueTimer': 28,
+    'DecodePointer': 4, 'DeleteTimerQueueTimer': 12, 'EncodePointer': 4,
+    'EnumSystemLocalesW': 8, 'FindFirstFileExA': 24, 'FindFirstFileExW': 24,
+    'FreeLibraryAndExitThread': 8, 'GetDateFormatW': 24, 'GetFileVersionInfoSizeW': 8,
+    'GetFileVersionInfoW': 16, 'GetModuleHandleExW': 12, 'GetNumaHighestNodeNumber': 4,
+    'GetProcessAffinityMask': 12, 'GetThreadTimes': 20, 'GetTimeFormatW': 24,
+    'GetVersionExW': 4, 'HeapQueryInformation': 20, 'InitializeSListHead': 4,
+    'InitializeSRWLock': 4, 'InterlockedCompareExchange64': 20, 'InterlockedFlushSList': 4,
+    'InterlockedPopEntrySList': 4, 'InterlockedPushEntrySList': 8,
+    'IsProcessorFeaturePresent': 4, 'MoveFileExW': 12, 'OutputDebugStringW': 4,
+    'PathFindFileNameW': 4, 'ProgIDFromCLSID': 8, 'QueryDepthSList': 4,
+    'QueryPerformanceFrequency': 4, 'QueueUserAPC': 12, 'RegisterWaitForSingleObject': 24,
+    'ReleaseSRWLockExclusive': 4, 'ReleaseSRWLockShared': 4, 'SetFilePointerEx': 20,
+    'SetProcessAffinityMask': 8, 'SetThreadAffinityMask': 8, 'SignalObjectAndWait': 16,
+    'StringFromGUID2': 12, 'SwitchToThread': 0, 'SystemTimeToTzSpecificLocalTime': 12,
+    'TryEnterCriticalSection': 4, 'UnregisterWait': 4, 'UnregisterWaitEx': 8,
+    'VerQueryValueW': 16, 'WaitForMultipleObjectsEx': 20, 'WaitForSingleObjectEx': 12,
 }
 
 def decorated(name):

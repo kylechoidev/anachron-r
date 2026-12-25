@@ -451,7 +451,12 @@ static uint64_t descriptor(uint32_t base, unsigned access) {
 /* Unicorn (for the few instructions not lifted) with flat segments and FS at the thread block. */
 static void start_unicorn(void) {
     uint64_t gdt[4]; uc_x86_mmr r; uint32_t cr0; int cs = 8, ds = 0x10, fs = 0x18;
-    if (uc_open(UC_ARCH_X86, UC_MODE_32, &uc) || uc_mem_map_ptr(uc, 0, SIZE, UC_PROT_ALL, mem)) die("cannot start the CPU emulator");
+    if (uc_open(UC_ARCH_X86, UC_MODE_32, &uc)) die("cannot start the CPU emulator");
+#ifdef PE_MODULES
+    /* Hide host SSE4.2 from guest CRTs (e.g. MSVCR110 wcsstr uses pcmpistri 0x0d, which drops partial matches at lane 7 in Unicorn 2.1.4). */
+    uc_ctl_set_cpu_model(uc, UC_CPU_X86_PENTIUM3);
+#endif
+    if (uc_mem_map_ptr(uc, 0, SIZE, UC_PROT_ALL, mem)) die("cannot start the CPU emulator");
 #ifdef ILK_WINDOW      /* the interpreter sees the same bytes at both addresses (native/modules.c) */
     if (uc_mem_map_ptr(uc, 0x43ff0000u, 0x04000000u, UC_PROT_ALL, mem + (0x43ff0000u & MASK))) die("cannot start the CPU emulator");
 #endif

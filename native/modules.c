@@ -14,6 +14,134 @@ static struct { uint32_t base, size, entry, rsrc, expdir, expsize; int dll, star
 static char stubs[MAXSTUB][64]; static int nstubs;
 static struct { uint32_t ret, val; } pend[64]; static int npend;
 
+/* ---- Cooperative single-threaded Win32 scheduler (for VC2012 c2.dll 4-worker pool) ---- */
+#define MAX_GT 16
+#define MAX_EV 64
+#define EV_BASE 0x00710000u
+#define TH_BASE 0x00730000u
+#define GT_STACK_SZ 0x100000u
+#define GT_TRAMP (TRAMP + 16)
+
+static struct { int used, manual, signaled; } gt_ev[MAX_EV];
+static int gt_nev;
+static struct {
+    int used, state; /* 0=empty, 1=runnable, 2=blocked, 3=done */
+    uint32_t tid, hthread, wait_n, wait_all, wait_sp, wait_ret, wait_pop, wait_handles[16];
+    uint32_t tls[64], tls_arr, stack_top;
+    uint8_t teb_head[0x40];
+    CPU cpu;
+} gt_thr[MAX_GT];
+static int gt_nthr = 1, gt_cur = 0;
+static uint32_t gt_tls_arr_main;
+static int gt_tls_slots;
+static struct { uint32_t base, raw_src, raw_sz, tot_sz; } gt_tls_mods[MAXMOD];
+static int gt_inited;
+
+static uint32_t take(uint32_t len, uint32_t align);
+
+static void gt_init_main(void) {
+    if (gt_inited) return;
+    gt_inited = 1;
+    gt_thr[0].used = 1; gt_thr[0].state = 1; gt_thr[0].tid = 1;
+    gt_thr[0].hthread = TH_BASE; gt_thr[0].tls_arr = gt_tls_arr_main;
+}
+static int gt_is_signaled(uint32_t h) {
+    if (h - EV_BASE < (uint32_t)gt_nev) return gt_ev[h - EV_BASE].signaled;
+    if (h - TH_BASE < (uint32_t)gt_nthr) return gt_thr[h - TH_BASE].state == 3;
+    return 1; /* mutex/semaphore/process/unknown: always signaled */
+}
+static void gt_consume(uint32_t h) {
+    if (h - EV_BASE < (uint32_t)gt_nev && !gt_ev[h - EV_BASE].manual) gt_ev[h - EV_BASE].signaled = 0;
+}
+static int gt_check_wait(int t, uint32_t *res) {
+    uint32_t k, ready = 0;
+    for (k = 0; k < gt_thr[t].wait_n; k++) {
+        if (gt_is_signaled(gt_thr[t].wait_handles[k])) {
+            if (!gt_thr[t].wait_all) {
+                gt_consume(gt_thr[t].wait_handles[k]);
+                *res = k; return 1;
+            }
+            ready++;
+        }
+    }
+    if (gt_thr[t].wait_all && ready == gt_thr[t].wait_n) {
+        for (k = 0; k < gt_thr[t].wait_n; k++) gt_consume(gt_thr[t].wait_handles[k]);
+        *res = 0; return 1;
+    }
+    return 0;
+}
+static void gt_wake_all(void) {
+    int i;
+    for (i = 0; i < gt_nthr; i++) {
+        uint32_t res = 0;
+        if (gt_thr[i].used && gt_thr[i].state == 2 && gt_check_wait(i, &res)) {
+            gt_thr[i].state = 1;
+            gt_thr[i].cpu.g.r[0] = res;
+            gt_thr[i].cpu.g.r[4] = gt_thr[i].wait_sp + gt_thr[i].wait_pop;
+            gt_thr[i].cpu.eip = gt_thr[i].wait_ret;
+        }
+    }
+}
+static int gt_switch(int next) {
+    if (next == gt_cur) return 0;
+    gt_thr[gt_cur].cpu = cpu;
+    memcpy(gt_thr[gt_cur].teb_head, mem + TEB, 0x40);
+    gt_cur = next;
+    memcpy(mem + TEB, gt_thr[gt_cur].teb_head, 0x40);
+    cpu = gt_thr[gt_cur].cpu;
+    return 1;
+}
+static int gt_yield(void) {
+    int i, next = -1;
+    gt_wake_all();
+    for (i = 1; i <= gt_nthr; i++) {
+        int c = (gt_cur + i) % gt_nthr;
+        if (gt_thr[c].used && gt_thr[c].state == 1) { next = c; break; }
+    }
+    if (next < 0) die("green-thread deadlock (no runnable thread; cur=%d)", gt_cur);
+    return gt_switch(next);
+}
+static uint32_t gt_spawn(uint32_t fn, uint32_t param, uint32_t *out_tid) {
+    int t, s; uint32_t arr, stk;
+    gt_init_main();
+    if (gt_nthr >= MAX_GT) die("too many threads");
+    t = gt_nthr++;
+    memset(&gt_thr[t], 0, sizeof gt_thr[t]);
+    gt_thr[t].used = 1; gt_thr[t].state = 1; gt_thr[t].tid = (uint32_t)(t + 1);
+    gt_thr[t].hthread = TH_BASE + (uint32_t)t;
+    stk = take(GT_STACK_SZ, 0x1000);
+    if (!stk) die("out of stack for thread %d", t);
+    gt_thr[t].stack_top = stk + GT_STACK_SZ - 16;
+    arr = take(MAXMOD * 4, 4);
+    for (s = 0; s < gt_tls_slots; s++) {
+        uint32_t blk = take((gt_tls_mods[s].tot_sz ? gt_tls_mods[s].tot_sz + 15u : 16u) & ~15u, 16);
+        if (gt_tls_mods[s].raw_sz) memcpy(mem + blk, mem + gt_tls_mods[s].raw_src, gt_tls_mods[s].raw_sz);
+        w32(arr + 4u * (uint32_t)s, blk);
+    }
+    gt_thr[t].tls_arr = arr;
+    memcpy(gt_thr[t].teb_head, mem + TEB, 0x40);
+    { uint32_t bad = BAD, self = TEB, top = stk + GT_STACK_SZ, lim = stk;
+      memcpy(gt_thr[t].teb_head + 0x00, &bad, 4);
+      memcpy(gt_thr[t].teb_head + 0x04, &top, 4);
+      memcpy(gt_thr[t].teb_head + 0x08, &lim, 4);
+      memcpy(gt_thr[t].teb_head + 0x18, &self, 4);
+      memcpy(gt_thr[t].teb_head + 0x2c, &arr, 4); }
+    gt_thr[t].cpu.mem = mem;
+    gt_thr[t].cpu.flags = 0x202;
+    gt_thr[t].cpu.g.r[4] = gt_thr[t].stack_top;
+    gt_thr[t].cpu.g.r[4] -= 4; w32(gt_thr[t].cpu.g.r[4], param);
+    gt_thr[t].cpu.g.r[4] -= 4; w32(gt_thr[t].cpu.g.r[4], GT_TRAMP);
+    gt_thr[t].cpu.eip = fn;
+    if (out_tid) *out_tid = gt_thr[t].tid;
+    return gt_thr[t].hthread;
+}
+static void gt_exit_cur(void) {
+    gt_thr[gt_cur].state = 3;
+    gt_wake_all();
+    gt_yield();
+}
+
+
 static int me;                          /* the program this process runs; its DLLs are every module that is not an .EXE */
 static int is_program(int i) { const char *e = strrchr(modules[i].file, '.'); return e && !strcmp(e, ".EXE"); }
 static uint32_t m16(uint32_t a) { return r32(a) & 0xffff; }
@@ -78,11 +206,14 @@ static void map_module(int i) {
     reloc = U32(h + 24 + 96 + 40); relsize = U32(h + 24 + 96 + 44); delta = base - pref;
     if (delta) {
         uint32_t p = base + reloc, end = p + relsize;
-        if (!reloc) die("%s cannot be moved", path);
-        while (p < end && r32(p + 4) >= 8) {
-            uint32_t page = base + r32(p), bytes = r32(p + 4), e;
-            for (e = 8; e + 2 <= bytes; e += 2) { uint32_t v = m16(p + e); if (v >> 12 == 3) w32(page + (v & 0xfff), r32(page + (v & 0xfff)) + delta); }
-            p += bytes;
+        if (!reloc) {
+            if (md[i].entry || md[i].expdir) die("%s cannot be moved", path);
+        } else {
+            while (p < end && r32(p + 4) >= 8) {
+                uint32_t page = base + r32(p), bytes = r32(p + 4), e;
+                for (e = 8; e + 2 <= bytes; e += 2) { uint32_t v = m16(p + e); if (v >> 12 == 3) w32(page + (v & 0xfff), r32(page + (v & 0xfff)) + delta); }
+                p += bytes;
+            }
         }
     }
     free(d);
@@ -737,7 +868,15 @@ static int runtime_api(const char *name, const uint32_t *a, uint32_t *eax) {
     else if (IS("InterlockedExchange")) { *eax = r32(a[0]); w32(a[0], a[1]); }
     else if (IS("SetErrorMode") || IS("SetUnhandledExceptionFilter") || IS("IsBadReadPtr") || IS("IsBadWritePtr") || IS("IsBadCodePtr")) *eax = 0;
     else if (IS("SetLastError")) { lasterr = a[0]; *eax = 0; }
-    else if (IS("GetEnvironmentStringsW")) { lasterr = 120; *eax = 0; }   /* the run-time then uses the 8-bit one */
+    else if (IS("GetEnvironmentStringsW")) {
+        const char *e = str(ENVA); uint32_t out = 0x222000u, k = 0;
+        while (*e && k < 0xfffeu) {
+            while (*e && k < 0xfffeu) w16(out + 2 * k++, (uint8_t)*e++);
+            w16(out + 2 * k++, 0); e++;
+        }
+        w16(out + 2 * k, 0);
+        *eax = out;
+    }
     else if (IS("GetUserDefaultLCID")) *eax = 0x409;
     else if (IS("GetCurrentThread")) *eax = BAD - 1;
     else if (IS("GetStartupInfoA")) { memset(str(a[0]), 0, 68); w32(a[0], 68); *eax = 0; }
@@ -789,9 +928,18 @@ static int runtime_api(const char *name, const uint32_t *a, uint32_t *eax) {
     else if (IS("GetUserDefaultUILanguage")) *eax = 0x409;
     else if (IS("QueryPerformanceCounter")) { qpc_counter += 1000ull; w32(a[0], (uint32_t)qpc_counter); w32(a[0] + 4, (uint32_t)(qpc_counter >> 32)); *eax = 1; }
     else if (IS("InterlockedCompareExchange")) { uint32_t old = r32(a[0]); if (old == a[2]) w32(a[0], a[1]); *eax = old; }
-    else if (IS("CreateMutexA") || IS("CreateMutexW") || IS("CreateEventA") || IS("CreateEventW") ||
+    else if (IS("CreateEventA") || IS("CreateEventW")) {
+        if (gt_nev >= MAX_EV) die("too many events");
+        gt_ev[gt_nev].used = 1; gt_ev[gt_nev].manual = (a[1] != 0); gt_ev[gt_nev].signaled = (a[2] != 0);
+        *eax = EV_BASE + (uint32_t)gt_nev++;
+    }
+    else if (IS("ResetEvent")) { if (a[0] - EV_BASE < (uint32_t)gt_nev) gt_ev[a[0] - EV_BASE].signaled = 0; *eax = 1; }
+    else if (IS("GetCurrentThreadId")) { gt_init_main(); *eax = gt_thr[gt_cur].tid; }
+    else if (IS("TlsGetValue")) { lasterr = 0; *eax = a[0] < 64 ? gt_thr[gt_cur].tls[a[0]] : 0; }
+    else if (IS("TlsSetValue")) { if (a[0] >= 64) *eax = 0; else { gt_thr[gt_cur].tls[a[0]] = a[1]; *eax = 1; } }
+    else if (IS("CreateMutexA") || IS("CreateMutexW") ||
              IS("OpenEventA") || IS("OpenEventW") || IS("CreateSemaphoreW")) *eax = 0x00700000u;
-    else if (IS("ReleaseMutex") || IS("SetEvent") || IS("SetProcessWorkingSetSize") || IS("ResumeThread") ||
+    else if (IS("ReleaseMutex") || IS("SetProcessWorkingSetSize") || IS("ResumeThread") ||
              IS("LockFile") || IS("UnlockFile") || IS("LockFileEx") || IS("UnlockFileEx") ||
              IS("Beep") || IS("SetLocalTime") || IS("UnregisterClassA") || IS("SetFileAttributesW") ||
              IS("CryptAcquireContextA") || IS("CryptAcquireContextW") || IS("CryptReleaseContext") ||
@@ -809,9 +957,8 @@ static int runtime_api(const char *name, const uint32_t *a, uint32_t *eax) {
         if (a[1] == 2 && a[3]) { uint32_t sz = r32(a[3]); if (a[2] && sz) memset(mem + (a[2] & MASK), 0x42, sz < 16 ? sz : 16); w32(a[3], 16); }
         *eax = 1;
     }
-    else if (IS("WaitForMultipleObjects")) *eax = 0;
     else if (IS("TerminateProcess")) { exited = (int)a[1]; *eax = 1; }
-    else if (IS("ExitThread")) { exited = (int)a[0]; *eax = 0; }
+    else if (IS("ExitThread")) { if (gt_cur > 0) gt_exit_cur(); else { exited = (int)a[0]; *eax = 0; } }
     else if (IS("IsDBCSLeadByte")) *eax = 0;
     else if (IS("OpenFileMappingA") || IS("OpenFileMappingW")) *eax = fail(2, 0);
     else if (IS("OpenProcess")) *eax = BAD;
@@ -964,6 +1111,124 @@ static int runtime_api(const char *name, const uint32_t *a, uint32_t *eax) {
     }
     else if (IS("RegOpenKeyExW") || IS("RegQueryValueExW")) *eax = 2;
     else if (IS("SHGetFolderPathW")) *eax = 0x80004005u;
+    /* Visual C++ 2012 (11.0 / 17.00.61030) additions */
+    else if (IS("EncodePointer") || IS("DecodePointer")) *eax = a[0] ^ 0x5a3c9e17u;
+    else if (IS("AreFileApisANSI") || IS("TryEnterCriticalSection") || IS("SwitchToThread")) *eax = IS("SwitchToThread") ? 0 : 1;
+    else if (IS("IsProcessorFeaturePresent")) {
+        /* Match UC_CPU_X86_PENTIUM3: 2=CMPXCHG8B, 3=MMX, 6=SSE, 8=RDTSC, 12=NX (no SSE2/SSE4.2 to avoid Unicorn 2.1.4 pcmpistri bug). */
+        *eax = (a[0] == 2 || a[0] == 3 || a[0] == 6 || a[0] == 8 || a[0] == 12) ? 1 : 0;
+    }
+    else if (IS("QueryPerformanceFrequency")) {
+        w32(a[0], 10000000u); w32(a[0] + 4, 0); *eax = 1;
+    }
+    else if (IS("GetVersionExW")) {
+        uint32_t sz = r32(a[0]);
+        if (sz >= 276) {
+            memset(str(a[0]) + 4, 0, sz < 284 ? sz - 4 : 280);
+            w32(a[0] + 4, 6); w32(a[0] + 8, 1); w32(a[0] + 12, 7601); w32(a[0] + 16, 2);
+            *eax = 1;
+        } else *eax = fail(87, 0);
+    }
+    else if (IS("InitializeSRWLock") || IS("AcquireSRWLockExclusive") || IS("AcquireSRWLockShared") ||
+             IS("ReleaseSRWLockExclusive") || IS("ReleaseSRWLockShared")) *eax = 0;
+    else if (IS("InitializeSListHead")) { w32(a[0], 0); w32(a[0] + 4, 0); *eax = 0; }
+    else if (IS("InterlockedPushEntrySList")) {
+        uint32_t head = r32(a[0]), meta = r32(a[0] + 4);
+        w32(a[1], head); w32(a[0], a[1]);
+        w32(a[0] + 4, ((meta & 0xffffu) + 1u) | ((((meta >> 16) + 1u) & 0xffffu) << 16));
+        *eax = head;
+    }
+    else if (IS("InterlockedPopEntrySList")) {
+        uint32_t head = r32(a[0]), meta = r32(a[0] + 4);
+        if (head) {
+            w32(a[0], r32(head));
+            w32(a[0] + 4, ((meta & 0xffffu) - 1u) | ((((meta >> 16) + 1u) & 0xffffu) << 16));
+        }
+        *eax = head;
+    }
+    else if (IS("InterlockedFlushSList")) {
+        uint32_t head = r32(a[0]), meta = r32(a[0] + 4);
+        w32(a[0], 0); w32(a[0] + 4, ((meta >> 16) + 1u) << 16);
+        *eax = head;
+    }
+    else if (IS("QueryDepthSList")) *eax = r32(a[0] + 4) & 0xffffu;
+    else if (IS("InterlockedCompareExchange64")) {
+        uint32_t olo = r32(a[0]), ohi = r32(a[0] + 4);
+        if (olo == a[3] && ohi == a[4]) { w32(a[0], a[1]); w32(a[0] + 4, a[2]); }
+        *eax = olo; cpu.g.r[2] = ohi;
+    }
+    else if (IS("SetFilePointerEx")) {
+        int fd = fd_of(a[0]);
+        int64_t dist = (int64_t)((uint64_t)a[1] | ((uint64_t)a[2] << 32));
+        off_t pos = fd < 0 ? -1 : lseek(fd, (off_t)dist, (int)a[4]);
+        if (pos < 0) *eax = fail(fd >= 0 && errno == EINVAL ? 131 : 25, 0);
+        else {
+            if (a[3]) { w32(a[3], (uint32_t)(uint64_t)pos); w32(a[3] + 4, (uint32_t)((uint64_t)pos >> 32)); }
+            *eax = 1;
+        }
+    }
+    else if (IS("FindFirstFileExA")) {
+        char *slash; uint32_t h; char hp[700]; host_path(str(a[0]), hp, sizeof hp);
+        h = newh(-1); slash = strrchr(hp, '/');
+        if (!slash) { files[h] = 0; *eax = fail(2, BAD); return 1; }
+        *slash = 0; snprintf(finds[h].dir, sizeof finds[h].dir, "%s", hp); snprintf(finds[h].pat, sizeof finds[h].pat, "%s", slash + 1);
+        finds[h].d = opendir(hp);
+        if (!finds[h].d || !find_next(h, a[2])) { if (finds[h].d) closedir(finds[h].d); finds[h].d = NULL; files[h] = 0; *eax = fail(2, BAD); return 1; }
+        *eax = h;
+    }
+    else if (IS("FindFirstFileExW")) {
+        char s[700], hp[700], *slash; uint32_t h, tmp_a = 0x1fc000u;
+        narrow_to(a[0], s, sizeof s); host_path(s, hp, sizeof hp);
+        h = newh(-1); slash = strrchr(hp, '/');
+        if (!slash) { files[h] = 0; *eax = fail(2, BAD); return 1; }
+        *slash = 0; snprintf(finds[h].dir, sizeof finds[h].dir, "%s", hp); snprintf(finds[h].pat, sizeof finds[h].pat, "%s", slash + 1);
+        finds[h].d = opendir(hp);
+        if (!finds[h].d || !find_next(h, tmp_a)) { if (finds[h].d) closedir(finds[h].d); finds[h].d = NULL; files[h] = 0; *eax = fail(2, BAD); return 1; }
+        fill_find_data_w(a[2], tmp_a); *eax = h;
+    }
+    else if (IS("MoveFileExW")) {
+        char s1[700], s2[700], h1[700], h2[700]; narrow_to(a[0], s1, sizeof s1);
+        host_path(s1, h1, sizeof h1);
+        if (!a[1]) *eax = unlink(h1) ? fail(2, 0) : 1;
+        else { narrow_to(a[1], s2, sizeof s2); host_path(s2, h2, sizeof h2); *eax = rename(h1, h2) ? fail(2, 0) : 1; }
+    }
+    else if (IS("OutputDebugStringW")) *eax = 0;
+    else if (IS("SystemTimeToTzSpecificLocalTime")) { memcpy(mem + (a[2] & MASK), mem + (a[1] & MASK), 16); *eax = 1; }
+    else if (IS("GetProcessAffinityMask")) { if (a[1]) w32(a[1], 1); if (a[2]) w32(a[2], 1); *eax = 1; }
+    else if (IS("SetProcessAffinityMask") || IS("SetThreadAffinityMask")) *eax = 1;
+    else if (IS("GetNumaHighestNodeNumber")) { if (a[0]) w32(a[0], 0); *eax = 1; }
+    else if (IS("HeapQueryInformation")) { *eax = fail(120, 0); }
+    else if (IS("PathFindFileNameW")) {
+        uint32_t p = a[0], last = a[0];
+        while (p && m16(p)) { uint16_t c = m16(p); p += 2; if (c == '\\' || c == '/' || c == ':') last = p; }
+        *eax = last;
+    }
+    else if (IS("CoTaskMemAlloc")) *eax = heap_alloc(a[0]);
+    else if (IS("CoTaskMemFree")) { heap_free(a[0]); *eax = 0; }
+    else if (IS("CoTaskMemRealloc")) {
+        uint32_t old = a[0] ? r32(a[0] - 8) : 0;
+        if (!a[0]) *eax = heap_alloc(a[1]);
+        else if (!a[1]) { heap_free(a[0]); *eax = 0; }
+        else if ((*eax = heap_alloc(a[1]))) { memcpy(mem + *eax, mem + a[0], old < a[1] ? old : a[1]); heap_free(a[0]); }
+    }
+    else if (IS("GetFileVersionInfoSizeW") || IS("GetFileVersionInfoW") || IS("VerQueryValueW")) *eax = fail(1813, 0);
+    else if (IS("GetThreadTimes")) {
+        int k;
+        for (k = 1; k <= 4; k++) if (a[k]) { w32(a[k], 0); w32(a[k] + 4, 0); }
+        *eax = 1;
+    }
+    else if (IS("GetThreadPriority")) *eax = 0;
+    else if (IS("GetExitCodeThread")) { if (a[1]) w32(a[1], 0); *eax = 1; }
+    else if (IS("GetDateFormatW") || IS("GetTimeFormatW")) *eax = fail(87, 0);
+    else if (IS("EnumSystemLocalesW")) *eax = 1;
+    else if (IS("SignalObjectAndWait")) *eax = 0;
+    else if (IS("FreeLibraryAndExitThread")) { exited = (int)a[1]; *eax = 0; }
+    else if (IS("CoCreateInstance") || IS("CLSIDFromProgID") || IS("ProgIDFromCLSID")) *eax = 0x80040154u; /* REGDB_E_CLASSNOTREG */
+    else if (IS("CreatePipe")) {
+        int pfd[2];
+        if (pipe(pfd)) *eax = fail(8, 0);
+        else { w32(a[0], newh(pfd[0])); w32(a[1], newh(pfd[1])); *eax = 1; }
+    }
     else return 0;
 #undef IS
     return 1;
@@ -995,6 +1260,18 @@ static int module_api(const char *name, uint32_t sp, uint32_t ret) {
         else eax = i < 0 ? 0 : export_of(i, a1 >> 16 ? str(a1) : NULL, a1);
         if (!eax) lasterr = 127;
         cpu.g.r[4] = sp + 12;
+    } else if (IS("GetModuleHandleExW")) {
+        if (a0 & 4u) {   /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */
+            i = module_at(a1);
+        } else if (a1) {
+            narrow_to(a1, wbuf, sizeof wbuf);
+            i = find_module(wbuf);
+        } else {
+            i = me;
+        }
+        if (i >= 0) { if (a2) w32(a2, md[i].base); eax = 1; }
+        else { if (a2) w32(a2, 0); lasterr = 126; eax = 0; }
+        cpu.g.r[4] = sp + 16;
     } else if (IS("GetModuleFileNameA") || IS("GetModuleFileNameW")) {
         char full[260]; size_t n;
         int wide = IS("GetModuleFileNameW");
@@ -1015,6 +1292,43 @@ static int module_api(const char *name, uint32_t sp, uint32_t ret) {
             }
         }
         cpu.g.r[4] = sp + 16;
+    } else if (IS("CreateThread")) {
+        uint32_t tid = 0, ptid = r32(sp + 24);
+        eax = gt_spawn(a2, a3, &tid);
+        if (ptid) w32(ptid, tid);
+        cpu.g.r[4] = sp + 28;
+    } else if (IS("SetEvent")) {
+        if (a0 - EV_BASE < (uint32_t)gt_nev) gt_ev[a0 - EV_BASE].signaled = 1;
+        gt_wake_all();
+        eax = 1;
+        cpu.g.r[4] = sp + 8;
+    } else if (IS("ExitThread")) {
+        if (gt_cur > 0) { gt_exit_cur(); return 1; }
+        exited = (int)a0; eax = 0; cpu.g.r[4] = sp + 8;
+    } else if (IS("SwitchToThread")) {
+        gt_wake_all();
+        { int i; for (i = 1; i < gt_nthr; i++) { int c = (gt_cur + i) % gt_nthr; if (gt_thr[c].used && gt_thr[c].state == 1) { cpu.g.r[0] = 1; cpu.g.r[4] = sp + 4; cpu.eip = ret; gt_switch(c); return 1; } } }
+        eax = 0; cpu.g.r[4] = sp + 4;
+    } else if (IS("WaitForSingleObject") || IS("WaitForSingleObjectEx") ||
+               IS("WaitForMultipleObjects") || IS("WaitForMultipleObjectsEx")) {
+        uint32_t res = 0, k;
+        int is_multi = IS("WaitForMultipleObjects") || IS("WaitForMultipleObjectsEx");
+        uint32_t pop_sz = IS("WaitForSingleObject") ? 12u : IS("WaitForSingleObjectEx") ? 16u : IS("WaitForMultipleObjects") ? 20u : 24u;
+        uint32_t timeout = is_multi ? a3 : a1;
+        gt_thr[gt_cur].wait_all = is_multi ? (a2 != 0) : 0;
+        gt_thr[gt_cur].wait_n = is_multi ? (a0 > 16 ? 16 : a0) : 1;
+        if (is_multi) for (k = 0; k < gt_thr[gt_cur].wait_n; k++) gt_thr[gt_cur].wait_handles[k] = r32(a1 + 4u * k);
+        else gt_thr[gt_cur].wait_handles[0] = a0;
+        gt_thr[gt_cur].wait_sp = sp; gt_thr[gt_cur].wait_ret = ret; gt_thr[gt_cur].wait_pop = pop_sz;
+        if (gt_check_wait(gt_cur, &res)) {
+            eax = res; cpu.g.r[4] = sp + pop_sz;
+        } else if (timeout == 0) {
+            eax = 0x102u; cpu.g.r[4] = sp + pop_sz; /* WAIT_TIMEOUT */
+        } else {
+            gt_thr[gt_cur].state = 2;
+            gt_yield();
+            return 1;
+        }
     } else if (IS("LoadStringA")) {                             /* strings come from the module asked about */
         if ((i = module_of_handle(a0)) < 0) return 0;
         image_base = md[i].base; rsrc_rva = md[i].rsrc; return 0;
@@ -1116,17 +1430,28 @@ static int run_modules(const char *program, const char *cmdline) {
     snprintf(str(MODN), 0x1000, "C:\\%s", modules[me].file);
     { char *q; for (q = str(MODN); *q; q++) if (*q == '/') *q = '\\'; }
     w32(TEB, BAD); w32(TEB + 0x18, TEB); w32(TEB + 4, STACK); w32(TEB + 8, STACK - 0x100000);
-    /* Initialize static TLS (data directory 9) for the main EXE so fs:[0x2c] works (VC7.1/VC8 cl.exe). */
-    {   uint32_t b = md[me].base, lfa = r32(b + 0x3c), tls_rva = r32(b + lfa + 24 + 96 + 8 * 9);
-        if (tls_rva) {
-            uint32_t dir = b + tls_rva, tstart = r32(dir), tend = r32(dir + 4), tidx = r32(dir + 8), zfill = r32(dir + 16);
-            uint32_t raw = tend > tstart ? tend - tstart : 0, sz = raw + zfill;
-            uint32_t blk = take((sz ? sz + 15u : 16u) & ~15u, 16), arr = take(16, 4);
-            if (raw && tstart >= b && tend <= b + md[me].size) memcpy(mem + blk, mem + tstart, raw);
-            if (tidx) w32(tidx, 0);
-            w32(arr, blk);
-            w32(TEB + 0x2c, arr);
+    /* Initialize static TLS (data directory 9) for all loaded modules so fs:[0x2c] works (VC7.1/VC8 cl.exe, VC11 cl.exe + c2.dll). */
+    {   uint32_t arr = take(MAXMOD * 4, 4), nslot = 0; int m;
+        for (m = 0; m < nmodules; m++) {
+            uint32_t b, lfa, tls_rva;
+            if (!md[m].size) continue;
+            b = md[m].base; lfa = r32(b + 0x3c); tls_rva = r32(b + lfa + 24 + 96 + 8 * 9);
+            if (!tls_rva) continue;
+            {   uint32_t dir = b + tls_rva, tstart = r32(dir), tend = r32(dir + 4), tidx = r32(dir + 8), zfill = r32(dir + 16);
+                uint32_t raw = tend > tstart ? tend - tstart : 0, sz = raw + zfill;
+                uint32_t blk = take((sz ? sz + 15u : 16u) & ~15u, 16);
+                if (nslot >= MAXMOD) die("too many TLS modules");
+                if (raw && tstart >= b && tend <= b + md[m].size) memcpy(mem + blk, mem + tstart, raw);
+                gt_tls_mods[nslot].base = b; gt_tls_mods[nslot].raw_src = tstart;
+                gt_tls_mods[nslot].raw_sz = (raw && tstart >= b && tend <= b + md[m].size) ? raw : 0;
+                gt_tls_mods[nslot].tot_sz = sz;
+                if (tidx) w32(tidx, nslot);
+                w32(arr + 4 * nslot, blk);
+                nslot++;
+            }
         }
+        if (nslot) w32(TEB + 0x2c, arr);
+        gt_tls_arr_main = arr; gt_tls_slots = (int)nslot; gt_init_main();
     }
     files[1] = 1; files[2] = 2; files[3] = 3;
     cpu.g.r[4] = STACK - 16; cpu.eip = md[me].entry; cpu.flags = 0x202;
@@ -1137,6 +1462,7 @@ static int run_modules(const char *program, const char *cmdline) {
             uint32_t sp = cpu.g.r[4], ret, pop; const char *fn, *at; int k;
             if (cpu.eip == SEH_TRAMP) { seh_returned(); continue; }
             if (cpu.eip == UNWIND_TRAMP) { unwind_returned(); continue; }
+            if (cpu.eip == GT_TRAMP) { gt_exit_cur(); continue; }
             if (cpu.eip == TRAMP) { if (!npend) die("stray DllMain return"); npend--; cpu.eip = pend[npend].ret; cpu.g.r[0] = pend[npend].val; continue; }
             k = (int)((cpu.eip - STUB) / 4);
             if (k >= nstubs) die("jump to unknown address %08x", (unsigned)cpu.eip);
@@ -1151,6 +1477,7 @@ static int run_modules(const char *program, const char *cmdline) {
             {   uint32_t a[10]; int j;
                 for (j = 0; j < 10; j++) a[j] = r32(sp + 4 + 4 * (uint32_t)j);
                 if (!runtime_api(fn, a, &cpu.g.r[0])) cpu.g.r[0] = api(fn, sp);
+                else if (trace) fprintf(stderr, "  -> %s(%x,%x,%x,%x) = %x (err=%u)\n", fn, a[0], a[1], a[2], a[3], cpu.g.r[0], lasterr);
             } cpu.g.r[4] = sp + 4 + pop; cpu.eip = ret;
         } else {
             int m = module_at(cpu.eip);

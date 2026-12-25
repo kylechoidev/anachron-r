@@ -82,6 +82,12 @@ compared there.
 |---|---|---|---|---|
 | CL, C1, C1XX, C2, CLUI | `ms-vc-8.0-sp1-r` | Prototype | Smoke tests only | not built |
 
+## Microsoft Visual C++ 11.0 (2012, x86_amd64)
+
+| Part | Program | Status | Checked | Windows |
+|---|---|---|---|---|
+| CL, C1, C1XX, C2, CLUI | `ms-vc-11.0-x86_amd64-r` | Prototype | Smoke tests only | not built |
+
 ## Borland C++
 
 | Part | Program | Status | Checked | Windows |

@@ -152,6 +152,8 @@ def emit(base, img, seen, out, entry_name):
 
 def main(path, out, cover=None):
     d, entry, base, secs, img = image(path)
+    if not entry and not export_targets(d, img):
+        emit(base, img, {}, out, 'step'); return
     rva, vs = next((r, v) for r, v, *_, f in secs if r <= entry < r+v)
     seen, funcs, *_ = descend(entry, secs, img)
     direct = len(seen)

@@ -464,7 +464,7 @@ def mask(t, data, when=None):
     if 'pe-timestamp' in t.spec.get('volatile', []) and data[:2] == b'MZ' and len(data) > 64:
         h = int.from_bytes(data[60:64], 'little')
         if data[h:h + 4] == b'PE\0\0': data = data[:h + 8] + bytes(4) + data[h + 12:]
-    if 'coff-timestamp' in t.spec.get('volatile', []) and data[:2] == b'\x4c\x01':     # an i386 object file
+    if 'coff-timestamp' in t.spec.get('volatile', []) and data[:2] in (b'\x4c\x01', b'\x64\x86'):     # i386 or amd64 object file
         data = data[:4] + bytes(4) + data[8:]
     if 'tlib-dictionary-tail' in t.spec.get('volatile', []) and data[:1] == b'\xf0' and data[-4:-2] == b'\xff\xff':
         data = data[:-2] + bytes(2)          # TLIB /E ends the file two bytes after the last list, with leftover memory

@@ -1,0 +1,4 @@
+{"name": "ms-vc-11.0-x86_amd64-r", "kind": "pe32", "exe": "BIN/CL.EXE", "keep_case": true, "env": {"INCLUDE": "C:\\INCLUDE;C:\\SDK_SHARED;C:\\SDK_UM", "LIB": "C:\\LIB"}, "volatile": ["coff-timestamp"],
+ "modules": [["BIN/CL.EXE", "400000"], ["BIN/1033/CLUI.DLL", "480000"], ["BIN/C1.DLL", "500000"], ["BIN/C1XX.DLL", "600000"],
+             ["BIN/C2.DLL", "900000"], ["BIN/MSPDB110.DLL", "e00000"], ["BIN/MSVCP110.DLL", "e80000"], ["BIN/MSVCR110.DLL", "f20000"]],
+ "cflags": ["-DMASK=0xfffffffu", "-DFASTMEM"], "gen_env": {"GEN_BLOCKS": "1"}}

@@ -47,7 +47,11 @@ def rebase(d, base, at, img):
     """apply the relocation table so that the image runs at `at` (the host does the same when it loads the module)"""
     h = struct.unpack_from('<I', d, 0x3c)[0]
     p, size = struct.unpack_from('<2I', d, h + 24 + 96 + 40)
-    if not p: raise ValueError('image has no relocations: it cannot be moved')
+    if not p:
+        entry = struct.unpack_from('<I', d, h + 24 + 16)[0]
+        exp_rva = struct.unpack_from('<I', d, h + 24 + 96)[0]
+        if not entry and not exp_rva: return
+        raise ValueError('image has no relocations: it cannot be moved')
     end = p + size
     while p + 8 <= end:
         page, n = struct.unpack_from('<2I', img, p)

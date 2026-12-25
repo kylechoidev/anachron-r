@@ -45,6 +45,8 @@ def lift(i):
         return f'wr{o.size*8}(c,{ea(o)},{v});'
     w = ops[0].size*8 if ops else 32
     op = i.opcode[0]
+    if m.startswith('lock ') and i.prefix[0] == 0xf0:
+        m = m[5:]
     if op in (0xa4,0xa5,0xaa,0xab,0xac,0xad,0xa6,0xa7,0xae,0xaf):      # string instructions
         pre = i.prefix
         if pre[3] == 0x67 or pre[1] not in (0, 0x26, 0x3e): raise No
@@ -74,6 +76,33 @@ def lift(i):
     if m == 'not': return wr(ops[0], f'~{rd(ops[0])}') + go
     if m in ('shl','shr','sar'):
         return wr(ops[0], f'alu_{m}{w}(c,{rd(ops[0])},{rd(ops[1]) if len(ops)>1 else 1})') + go
+    if m in ('shld','shrd') and w in (16, 32):
+        cnt = f'{ops[2].imm & 0xff:#x}u' if ops[2].type == 2 else rd(ops[2])
+        if ops[0].type == 3:
+            return f'{{uint32_t a={ea(ops[0])};wr{w}(c,a,alu_{m}{w}(c,rd{w}(c,a),{rd(ops[1])},{cnt}));}}' + go
+        return wr(ops[0], f'alu_{m}{w}(c,{rd(ops[0])},{rd(ops[1])},{cnt})') + go
+    if m in ('bsf','bsr') and w in (16, 32):
+        return wr(ops[0], f'alu_{m}{w}(c,{rd(ops[0])},{rd(ops[1])})') + go
+    if m in ('bt','bts','btr','btc') and w in (16, 32):
+        bop = {'bt': 0, 'bts': 1, 'btr': 2, 'btc': 3}[m]
+        idx = f'{ops[1].imm & 0xff:#x}u' if ops[1].type == 2 else rd(ops[1])
+        if ops[0].type == 3:
+            return f'alu_bt_mem{w}(c,{ea(ops[0])},(int32_t){idx},{1 if ops[1].type==2 else 0},{bop});' + go
+        if bop == 0: return f'alu_bt_reg(c,{rd(ops[0])},{idx},{w},0);' + go
+        return wr(ops[0], f'alu_bt_reg(c,{rd(ops[0])},{idx},{w},{bop})') + go
+    if m == 'bswap' and w == 32 and ops[0].type == 1:
+        return wr(ops[0], f'alu_bswap32({rd(ops[0])})') + go
+    if m == 'xadd' and w in (8, 16, 32):
+        if ops[0].type == 3:
+            return f'{{uint32_t a={ea(ops[0])},v=rd{w}(c,a),u={rd(ops[1])},r=alu_add{w}(c,v,u);{wr(ops[1],"v")}wr{w}(c,a,r);}}' + go
+        return f'{{uint32_t v={rd(ops[0])},u={rd(ops[1])},r=alu_add{w}(c,v,u);{wr(ops[1],"v")}{wr(ops[0],"r")}}}' + go
+    if m == 'cmpxchg' and w in (8, 16, 32):
+        acc = {8: 'c->g.b[0]', 16: 'c->g.x[0]', 32: 'c->g.r[0]'}[w]
+        if ops[0].type == 3:
+            return f'{{uint32_t a={ea(ops[0])},d=rd{w}(c,a),s={rd(ops[1])};alu_sub{w}(c,{acc},d);if(F(ZF))wr{w}(c,a,s);else {acc}=d;}}' + go
+        return f'{{uint32_t d={rd(ops[0])},s={rd(ops[1])};alu_sub{w}(c,{acc},d);if(F(ZF)){{{wr(ops[0],"s")}}}else {acc}=d;}}' + go
+    if m.startswith('cmov') and m[4:] in CC and w in (16, 32):
+        return f'{{uint32_t v={rd(ops[1])};if({CC[m[4:]]}){{{wr(ops[0],"v")}}}}}' + go
     if m == 'push' and w == 32 or (m == 'push' and ops[0].type == 2): return f'{{uint32_t v={rd(ops[0])};push32(c,v);}}' + go
     if m == 'pop' and w == 32: return f'{{uint32_t v=pop32(c);{wr(ops[0],"v")}}}' + go
     if m == 'enter' and ops[1].imm == 0: return f'push32(c,c->g.r[5]);c->g.r[5]=c->g.r[4];c->g.r[4]-={ops[0].imm}u;' + go
@@ -84,9 +113,13 @@ def lift(i):
         return f'c->eip=(--c->g.r[1]{more})?{ops[0].imm:#x}u:{nxt};'
     if m == 'jecxz': return f'c->eip=c->g.r[1]?{nxt}:{ops[0].imm:#x}u;'
     if m == 'xlatb' and not i.prefix[1]: return 'c->g.b[0]=rd8(c,c->g.r[3]+c->g.b[0]);' + go
-    if m == 'pushfd': return 'push32(c,(c->flags&0xcd5u)|0x202u);' + go
+    if m == 'pushfd': return 'push32(c,(c->flags&0x240cd5u)|0x202u);' + go
+    if m == 'popfd': return 'c->flags=(pop32(c)&0x240cd5u)|0x202u;' + go
+    if m == 'sahf': return 'c->flags=(c->flags&~0xd5u)|(c->g.b[1]&0xd5u);' + go
+    if m == 'lahf': return 'c->g.b[1]=(uint8_t)((c->flags&0xd5u)|2u);' + go
     if m == 'leave': return 'c->g.r[4]=c->g.r[5];c->g.r[5]=pop32(c);' + go
     if m == 'cdq': return 'c->g.r[2]=(c->g.r[0]>>31)?0xffffffffu:0;' + go
+    if m == 'cwd': return 'c->g.x[4]=(c->g.x[0]&0x8000u)?0xffffu:0;' + go
     if m == 'cbw': return 'c->g.x[0]=(uint16_t)(int16_t)(int8_t)c->g.b[0];' + go
     if m == 'cwde': return 'c->g.r[0]=(uint32_t)(int32_t)(int16_t)c->g.x[0];' + go
     if m == 'nop': return go
@@ -101,7 +134,7 @@ def lift(i):
     if m == 'call' and i.opcode[0] in (0xe8, 0xff):
         t = f'{ops[0].imm:#x}u' if ops[0].type == 2 else rd(ops[0])
         return f'{{uint32_t t={t};push32(c,{nxt});c->eip=t;}}'
-    if m == 'ret': return 'c->eip=pop32(c);' + (f'c->g.r[4]+={ops[0].imm};' if ops else '')
+    if m in ('ret', 'repz ret', 'rep ret'): return 'c->eip=pop32(c);' + (f'c->g.r[4]+={ops[0].imm};' if ops else '')
     raise No
 
 def overlay(path, profile, hottab, out):
@@ -115,38 +148,110 @@ def overlay(path, profile, hottab, out):
         if a not in seen: seen.update(descend(a, secs, img, seen)[0])
     emit(base, img, {a: n for a, n in seen.items() if a not in hot}, out, 'step_cold')
 
+def branch_info(i):
+    """For direct branches that GEN_BLOCKS=1 can chain via intra-chunk goto, return ('jmp', target) or ('jcc', cond, target)."""
+    m, ops = i.mnemonic, i.operands
+    if m == 'jmp' and i.opcode[0] != 0xea and ops and ops[0].type == 2:
+        return ('jmp', ops[0].imm & 0xffffffff)
+    if m and m[0] == 'j' and m[1:] in CC:
+        return ('jcc', CC[m[1:]], ops[0].imm & 0xffffffff)
+    if m in ('loop', 'loope', 'loopne') and i.prefix[3] != 0x67:
+        more = {'loop': '', 'loope': '&&(c->flags&ZF)', 'loopne': '&&!(c->flags&ZF)'}[m]
+        return ('jcc', f'--c->g.r[1]{more}', ops[0].imm & 0xffffffff)
+    if m == 'jecxz':
+        return ('jcc', '!c->g.r[1]', ops[0].imm & 0xffffffff)
+    return None
+
 def emit(base, img, seen, out, entry_name):
-    """One switch case per instruction. With GEN_BLOCKS=1 straight-line cases fall through into each other, so a whole
-    basic block runs per dispatch and the C compiler can drop flag results nobody reads. Without it every instruction
-    returns, which is what difftest32 compares against the emulator one step at a time."""
+    """One switch case per instruction. With GEN_BLOCKS=1 straight-line cases fall through and intra-chunk direct
+    branches chain via goto, so whole basic blocks and inner loops run without returning to the host dispatch loop.
+    Without it every instruction returns, which is what difftest32 compares against the emulator one step at a time."""
     md = Cs(CS_ARCH_X86, CS_MODE_32); md.detail = True
     blocks = os.environ.get('GEN_BLOCKS') == '1'
     lifted, bad, table = [], {}, []
     for a in sorted(seen):
         i = next(md.disasm(bytes(img[a:a+seen[a]]), base+a, 1))
         try:
-            lifted.append((base+a, lift(i), base+a+i.size))
+            lifted.append((base+a, lift(i), (base+a+i.size)&0xffffffff, branch_info(i)))
             table.append(f'{base+a:x} {bytes(i.bytes).hex()} {i.mnemonic}')
         except No: bad[i.mnemonic] = bad.get(i.mnemonic, 0)+1
+    # Group into 4 KB page-aligned chunks when address span fits a compact O(1) dispatch table (<= 8192 pages = 32 MB),
+    # otherwise fall back to 1500-instruction chunks with binary search.
+    use_page_tbl = False
+    if lifted:
+        min_page = lifted[0][0] & ~0xfff
+        max_page = lifted[-1][0] & ~0xfff
+        npages = ((max_page - min_page) >> 12) + 1
+        if npages <= 8192:
+            use_page_tbl = True
+            by_page = {}
+            for item in lifted:
+                p = (item[0] - min_page) >> 12
+                by_page.setdefault(p, []).append(item)
+            page_ids = sorted(by_page)
+            chunks = [by_page[p] for p in page_ids]
+        else:
+            chunks = [lifted[k:k+1500] for k in range(0, len(lifted), 1500)]
+    else:
+        chunks = []
     with open(out, 'w') as f:
         f.write('#include "rt32.h"\n')
-        chunks = [lifted[k:k+1500] for k in range(0, len(lifted), 1500)]
         for n, ch in enumerate(chunks):
             f.write(f'static int s{n}(CPU*c){{switch(c->eip){{\n')
-            for k, (at, code, nxt) in enumerate(ch):
+            if blocks:
+                in_ch = {at for at, _, _, _ in ch}
+                labels = set()
+                for k, (at, _, nxt, br) in enumerate(ch):
+                    if br is None: continue
+                    if br[0] == 'jmp':
+                        if br[1] in in_ch and br[1] != at: labels.add(br[1])
+                    else:
+                        if br[2] in in_ch and br[2] != at: labels.add(br[2])
+                        if nxt in in_ch and not (k + 1 < len(ch) and ch[k+1][0] == nxt): labels.add(nxt)
+            for k, (at, code, nxt, br) in enumerate(ch):
                 go = f'c->eip={nxt:#x}u;'
                 if blocks:
+                    lbl = f'L_{at:x}:' if at in labels else ''
+                    fall = (k + 1 < len(ch) and ch[k+1][0] == nxt)
+                    if br is not None:
+                        if br[0] == 'jmp':
+                            t = br[1]
+                            if t in in_ch and t != at:
+                                f.write(f'case {at:#x}u:{lbl}goto L_{t:x};\n'); continue
+                            f.write(f'case {at:#x}u:{lbl}{code}return 1;\n'); continue
+                        else:
+                            cond, t = br[1], br[2]
+                            t_in = (t in in_ch and t != at)
+                            if t_in and fall:
+                                f.write(f'case {at:#x}u:{lbl}if({cond})goto L_{t:x};\n'); continue
+                            if t_in and nxt in in_ch:
+                                f.write(f'case {at:#x}u:{lbl}if({cond})goto L_{t:x};goto L_{nxt:x};\n'); continue
+                            if t_in:
+                                f.write(f'case {at:#x}u:{lbl}if({cond})goto L_{t:x};c->eip={nxt:#x}u;return 1;\n'); continue
+                            if fall:
+                                f.write(f'case {at:#x}u:{lbl}if({cond}){{c->eip={t:#x}u;return 1;}}\n'); continue
+                            f.write(f'case {at:#x}u:{lbl}{code}return 1;\n'); continue
                     if 'return 0;' in code: code = f'c->eip={at:#x}u;' + code      # the interpreter takes over here
-                    if code.endswith(go) and k + 1 < len(ch) and ch[k+1][0] == nxt:
-                        f.write(f'case {at:#x}u:{code[:-len(go)]}\n'); continue
+                    if code.endswith(go) and fall:
+                        body = code[:-len(go)] or ';'
+                        f.write(f'case {at:#x}u:{lbl}{body}\n'); continue
+                    f.write(f'case {at:#x}u:{lbl}{code}return 1;\n'); continue
                 f.write(f'case {at:#x}u:{code}return 1;\n')
             f.write('default:return 0;}}\n')
-        def search(lo, hi):
-            if hi - lo == 1: return f'return s{lo}(c);'
-            mid = (lo + hi) // 2
-            return f'if(c->eip<={chunks[mid-1][-1][0]:#x}u){{{search(lo, mid)}}}{search(mid, hi)}'
-        f.write(f'int {entry_name}(CPU*c){{' + (search(0, len(chunks)) if chunks else 'return 0;') + '}\n')
-    open(out + '.tab', 'w').write('\n'.join(table))
+        if not chunks:
+            f.write(f'int {entry_name}(CPU*c){{(void)c;return 0;}}\n')
+        elif use_page_tbl:
+            inits = ','.join(f'[{p}]=s{n}' for n, p in enumerate(page_ids))
+            f.write(f'static int(*const _pt[{npages}])(CPU*)={{{inits}}};\n')
+            f.write(f'int {entry_name}(CPU*c){{if(c->eip<{min_page:#x}u)return 0;uint32_t p=(c->eip-{min_page:#x}u)>>12;return(p<{npages}u&&_pt[p])?_pt[p](c):0;}}\n')
+        else:
+            def search(lo, hi):
+                if hi - lo == 1: return f'return s{lo}(c);'
+                mid = (lo + hi) // 2
+                return f'if(c->eip<={chunks[mid-1][-1][0]:#x}u){{{search(lo, mid)}}}{search(mid, hi)}'
+            f.write(f'int {entry_name}(CPU*c){{' + search(0, len(chunks)) + '}\n')
+    with open(out + '.tab', 'w') as tf:
+        tf.write('\n'.join(table))
     total = len(lifted)+sum(bad.values())
     print(f'{entry_name}: {len(lifted)}/{total} instructions; unlifted {dict(sorted(bad.items(), key=lambda x: -x[1])[:8])}')
 

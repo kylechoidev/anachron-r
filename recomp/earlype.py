@@ -127,7 +127,7 @@ def descend(entry, secs, img, known=()):
                     todo.append(o.imm)
                     if m == 'call': funcs.add(o.imm)
                 else: indirect += 1
-            if m in ('jmp', 'ret', 'retf', 'iretd', 'int3'): break
+            if m in ('jmp', 'ret', 'repz ret', 'rep ret', 'retf', 'iretd', 'int3'): break
             a += i.size
     return seen, funcs, indirect, bad, vs
 

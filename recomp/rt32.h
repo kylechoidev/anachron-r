@@ -90,3 +90,34 @@ static inline void str_cmps##w(CPU*c,int rep){int d=F(DF)?-(w/8):w/8;while(!rep|
 static inline void str_scas##w(CPU*c,int rep){int d=F(DF)?-(w/8):w/8;while(!rep||c->g.r[1]){alu_sub##w(c,(T)c->g.r[0],RD(c,c->g.r[7])); \
   c->g.r[7]+=d;if(!rep)break;c->g.r[1]--;if((rep==1)!=F(ZF))break;}}
 STR(8,uint8_t,rd8,wr8) STR(16,uint16_t,rd16,wr16) STR(32,uint32_t,rd32,wr32)
+/* bit scan, double-precision shifts, bit test/modify, byte swap */
+static inline uint16_t alu_bsf16(CPU*c,uint16_t d,uint16_t s){szp(c,s,16);c->flags&=~(CF|OF|AF);return s?(uint16_t)__builtin_ctz((uint32_t)s):d;}
+static inline uint32_t alu_bsf32(CPU*c,uint32_t d,uint32_t s){szp(c,s,32);c->flags&=~(CF|OF|AF);return s?(uint32_t)__builtin_ctz(s):d;}
+static inline uint16_t alu_bsr16(CPU*c,uint16_t d,uint16_t s){szp(c,s,16);c->flags&=~(CF|OF|AF);return s?(uint16_t)(31-__builtin_clz((uint32_t)s)):d;}
+static inline uint32_t alu_bsr32(CPU*c,uint32_t d,uint32_t s){szp(c,s,32);c->flags&=~(CF|OF|AF);return s?(uint32_t)(31-__builtin_clz(s)):d;}
+static inline uint16_t alu_shld16(CPU*c,uint16_t d,uint16_t s,uint32_t n){n&=31;if(!n)return d;
+  uint64_t w=((uint64_t)d<<32)|((uint64_t)s<<16)|d;uint16_t r=(uint16_t)((w<<n)>>32);int cf=(int)((w>>(48-n))&1);
+  szp(c,r,16);setf(c,CF,cf);setf(c,OF,((r>>15)^cf)&1);return r;}
+static inline uint16_t alu_shrd16(CPU*c,uint16_t d,uint16_t s,uint32_t n){n&=31;if(!n)return d;
+  uint64_t w=((uint64_t)d<<32)|((uint64_t)s<<16)|d;uint16_t r=(uint16_t)(w>>n);int cf=(int)((w>>(n-1))&1);
+  szp(c,r,16);setf(c,CF,cf);setf(c,OF,((r>>15)^(r>>14))&1);return r;}
+static inline uint32_t alu_shld32(CPU*c,uint32_t d,uint32_t s,uint32_t n){n&=31;if(!n)return d;
+  uint64_t w=((uint64_t)d<<32)|s;uint32_t r=(uint32_t)((w<<n)>>32);int cf=(int)((w>>(64-n))&1);
+  szp(c,r,32);setf(c,CF,cf);setf(c,OF,((r>>31)^cf)&1);return r;}
+static inline uint32_t alu_shrd32(CPU*c,uint32_t d,uint32_t s,uint32_t n){n&=31;if(!n)return d;
+  uint64_t w=((uint64_t)s<<32)|d;uint32_t r=(uint32_t)(w>>n);int cf=(int)((w>>(n-1))&1);
+  szp(c,r,32);setf(c,CF,cf);setf(c,OF,((r>>31)^(r>>30))&1);return r;}
+static inline uint32_t alu_bt_reg(CPU*c,uint32_t v,uint32_t bit,int w,int op){
+  uint32_t m=1u<<(bit&(uint32_t)(w-1));setf(c,CF,(v&m)!=0);
+  return op==1?(v|m):op==2?(v&~m):op==3?(v^m):v;}
+static inline void alu_bt_mem16(CPU*c,uint32_t a,int32_t idx,int is_imm,int op){
+  uint32_t bit=(uint32_t)idx&15u;
+  if(!is_imm){int32_t s=(int16_t)idx;a+=(uint32_t)(((s-(int32_t)bit)/16)*2);}
+  uint16_t v=rd16(c,a),m=(uint16_t)(1u<<bit);setf(c,CF,(v&m)!=0);
+  if(op)wr16(c,a,(uint16_t)(op==1?(v|m):op==2?(v&~m):(v^m)));}
+static inline void alu_bt_mem32(CPU*c,uint32_t a,int32_t idx,int is_imm,int op){
+  uint32_t bit=(uint32_t)idx&31u;
+  if(!is_imm){int64_t s=(int32_t)idx;a+=(uint32_t)(((s-(int64_t)bit)/32)*4);}
+  uint32_t v=rd32(c,a),m=1u<<bit;setf(c,CF,(v&m)!=0);
+  if(op)wr32(c,a,op==1?(v|m):op==2?(v&~m):(v^m));}
+static inline uint32_t alu_bswap32(uint32_t v){return (v>>24)|((v>>8)&0xff00u)|((v<<8)&0xff0000u)|(v<<24);}

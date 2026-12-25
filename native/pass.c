@@ -4,6 +4,10 @@
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
+#ifndef _WIN32
+#include <poll.h>
+#include <signal.h>
+#endif
 #include <unicorn/unicorn.h>
 #include "host.h"
 #include "util.h"
@@ -440,7 +444,16 @@ static uint32_t api(const char *name, uint32_t sp) {
     die("unimplemented import %s", name); return 0;
 }
 
-static const int UREG[8] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX, UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI};
+static const int UREG_W[9] = {
+    UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX,
+    UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI,
+    UC_X86_REG_EFLAGS
+};
+static const int UREG_R[10] = {
+    UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX,
+    UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI,
+    UC_X86_REG_EFLAGS, UC_X86_REG_EIP
+};
 
 static uint64_t descriptor(uint32_t base, unsigned access) {
     uint64_t lim = 0xfffff;
@@ -475,15 +488,33 @@ static void start_unicorn(void) {
 #endif
 }
 
-static void interpret_one(void) {
-    int k; uint32_t fl = cpu.flags | 2; uc_err e;
+static unsigned interpret_one(int allow_x87_chain) {
+    uint32_t fl = cpu.flags | 2, eip = cpu.eip; uc_err e;
+    unsigned steps = 0;
+    int chain = allow_x87_chain && (mem[eip & MASK] >= 0xd8u && mem[eip & MASK] <= 0xdfu);
+    void *wvals[9] = {
+        &cpu.g.r[0], &cpu.g.r[1], &cpu.g.r[2], &cpu.g.r[3],
+        &cpu.g.r[4], &cpu.g.r[5], &cpu.g.r[6], &cpu.g.r[7],
+        &fl
+    };
+    void *rvals[10] = {
+        &cpu.g.r[0], &cpu.g.r[1], &cpu.g.r[2], &cpu.g.r[3],
+        &cpu.g.r[4], &cpu.g.r[5], &cpu.g.r[6], &cpu.g.r[7],
+        &cpu.flags, &cpu.eip
+    };
     if (!uc) start_unicorn();
-    for (k = 0; k < 8; k++) uc_reg_write(uc, UREG[k], &cpu.g.r[k]);
-    uc_reg_write(uc, UC_X86_REG_EFLAGS, &fl);
-    e = uc_emu_start(uc, cpu.eip, 0, 0, 1);
-    if (e) die("crash at %08x: %s", (unsigned)cpu.eip, uc_strerror(e));
-    for (k = 0; k < 8; k++) uc_reg_read(uc, UREG[k], &cpu.g.r[k]);
-    uc_reg_read(uc, UC_X86_REG_EFLAGS, &cpu.flags); uc_reg_read(uc, UC_X86_REG_EIP, &cpu.eip);
+    uc_reg_write_batch(uc, UREG_W, wvals, 9);
+    for (;;) {
+        e = uc_emu_start(uc, eip, 0, 0, 1);
+        if (e) die("crash at %08x: %s", (unsigned)eip, uc_strerror(e));
+        steps++;
+        if (!chain || steps >= 32) break;
+        uc_reg_read(uc, UC_X86_REG_EIP, &eip);
+        if (eip >= STUB) break;
+        { uint8_t b = mem[eip & MASK]; if (b < 0xd8u || b > 0xdfu) break; }
+    }
+    uc_reg_read_batch(uc, UREG_R, rvals, 10);
+    return steps;
 }
 
 static int std_layout;           /* VC 1.5 style standard PE32, not the C 7.0 pre-release layout */
@@ -530,7 +561,7 @@ static void load_image(const char *name, uint32_t *entry) {
 #endif
 
 int run_pass(const char *name, const char *cmdline) {
-    const Pass *p = NULL; int k, stats = getenv("STATS") != NULL, interp_only = getenv("MSC7_INTERP") != NULL; uint32_t entry;
+    const Pass *p = NULL; int k, stats = getenv("STATS") != NULL, interp_only = getenv("MSC7_INTERP") != NULL, profiling = getenv("MSC7_PROFILE") != NULL; uint32_t entry;
     unsigned long long native = 0, fallback = 0;
     static const char defenv[] = "PATH=C:\\BIN\0INCLUDE=C:\\INCLUDE\0LIB=C:\\LIB\0TMP=D:\\\0";
     const char *hex = getenv("HOSTENV");
@@ -564,11 +595,21 @@ int run_pass(const char *name, const char *cmdline) {
         else {
             cpu.nw = 0;
             if (!interp_only && (p->hot(&cpu) || p->cold(&cpu))) native++;
-            else { if (getenv("MSC7_PROFILE")) note_interpreted(cpu.eip); interpret_one(); fallback++; }
+            else { if (profiling) note_interpreted(cpu.eip); fallback += interpret_one(!interp_only && !profiling); }
         }
     }
     fflush(NULL);
     write_profile(name);
     if (stats) fprintf(stderr, "%s: exit %d; native %llu, interpreted %llu\n", name, exited, native, fallback);
     return exited;
+}
+
+int run_worker(const char *name) {
+#if defined(PE_MODULES) && !defined(_WIN32)
+    return run_modules_worker(name);
+#else
+    (void)name;
+    die("--worker mode requires POSIX and PE_MODULES");
+    return 250;
+#endif
 }

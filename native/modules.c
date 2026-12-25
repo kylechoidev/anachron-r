@@ -1412,11 +1412,21 @@ static void unwind_returned(void) {
     unwind_step(sp + 16, rec, ctx);
 }
 
-static int run_modules(const char *program, const char *cmdline) {
-    int i, stats = getenv("STATS") != NULL, interp_only = getenv("MSC7_INTERP") != NULL, trace = getenv("MSC7_TRACE") != NULL;
-    unsigned long long native = 0, fallback = 0; int *profiled;
-    static const char defenv[] = "PATH=C:\\BIN\0INCLUDE=C:\\INCLUDE\0LIB=C:\\LIB\0TMP=D:\\\0";
-    const char *hex = getenv("HOSTENV");
+static double mono_ms(void) {
+#ifdef _WIN32
+    return 0.0;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+#endif
+}
+
+static double t_prep_pe_ms, t_prep_uc_ms;
+
+static void prepare_modules(const char *program, int preinit_uc) {
+    int i;
+    double t0 = mono_ms();
     if (!(mem = calloc((size_t)SIZE + 4096, 1))) die("out of memory");
     mem = (uint8_t *)(((uintptr_t)mem + 4095) & ~(uintptr_t)4095);
     cpu.mem = mem;                       /* r32 reads through it, from here on */
@@ -1425,8 +1435,6 @@ static int run_modules(const char *program, const char *cmdline) {
     for (i = 0; i < nmodules; i++) if (i == me || !is_program(i)) map_module(i);
     for (i = 0; i < nmodules; i++) if (md[i].size) bind_module(i);
     std_layout = 1; host_new_case = 1; host_keep_case = 1; image_base = md[me].base; rsrc_rva = md[me].rsrc;
-    snprintf(str(CMD), 0x1000, "%s", cmdline);
-    if (hex) env_from_hex(hex, mem + ENVA, 0xffff); else memcpy(mem + ENVA, defenv, sizeof defenv);
     snprintf(str(MODN), 0x1000, "C:\\%s", modules[me].file);
     { char *q; for (q = str(MODN); *q; q++) if (*q == '/') *q = '\\'; }
     w32(TEB, BAD); w32(TEB + 0x18, TEB); w32(TEB + 4, STACK); w32(TEB + 8, STACK - 0x100000);
@@ -1454,10 +1462,38 @@ static int run_modules(const char *program, const char *cmdline) {
         gt_tls_arr_main = arr; gt_tls_slots = (int)nslot; gt_init_main();
     }
     files[1] = 1; files[2] = 2; files[3] = 3;
+    t_prep_pe_ms = mono_ms() - t0;
+    if (preinit_uc && !uc) {
+        double tu0 = mono_ms();
+        start_unicorn();
+        t_prep_uc_ms = mono_ms() - tu0;
+    }
+}
+
+static int exec_modules(const char *cmdline, const char *hex) {
+    int stats = getenv("STATS") != NULL, interp_only = getenv("MSC7_INTERP") != NULL, trace = getenv("MSC7_TRACE") != NULL;
+    int profiling = getenv("MSC7_PROFILE") != NULL, timing = getenv("ANACHRON_TIMING") != NULL;
+    int allow_chain = !interp_only && !profiling;
+    unsigned long long native = 0, fallback = 0; int *profiled;
+    static const char defenv[] = "PATH=C:\\BIN\0INCLUDE=C:\\INCLUDE\0LIB=C:\\LIB\0TMP=D:\\\0";
+    double t_exec0 = timing ? mono_ms() : 0.0, t_entry = t_exec0, t_uc_lazy = 0.0;
+    int hit_entry = 0;
+    uint32_t last_base = 0, last_size = 0;
+    int (*last_hot)(void *) = NULL, (*last_cold)(void *) = NULL;
+    snprintf(str(CMD), 0x1000, "%s", cmdline);
+    if (hex) env_from_hex(hex, mem + ENVA, 0xffff); else memcpy(mem + ENVA, defenv, sizeof defenv);
     cpu.g.r[4] = STACK - 16; cpu.eip = md[me].entry; cpu.flags = 0x202;
     /* Start the main EXE's static DLL imports and their transitive dependencies (last started runs first). */
     start_dll_tree(me, cpu.eip, 0);
     while (exited < 0) {
+        if (timing && !hit_entry && cpu.eip == md[me].entry) { t_entry = mono_ms(); hit_entry = 1; }
+        if (!interp_only && (uint32_t)(cpu.eip - last_base) < last_size) {
+            if (last_hot(&cpu) || last_cold(&cpu)) { native++; continue; }
+            if (profiling) note_interpreted(cpu.eip);
+            if (timing && !uc) { double u0 = mono_ms(); start_unicorn(); t_uc_lazy = mono_ms() - u0; }
+            fallback += interpret_one(allow_chain);
+            continue;
+        }
         if (cpu.eip >= STUB) {
             uint32_t sp = cpu.g.r[4], ret, pop; const char *fn, *at; int k;
             if (cpu.eip == SEH_TRAMP) { seh_returned(); continue; }
@@ -1481,15 +1517,20 @@ static int run_modules(const char *program, const char *cmdline) {
             } cpu.g.r[4] = sp + 4 + pop; cpu.eip = ret;
         } else {
             int m = module_at(cpu.eip);
-            if (!interp_only && m >= 0 && (modules[m].hot(&cpu) || modules[m].cold(&cpu))) native++;
+            if (m >= 0) {
+                last_base = md[m].base; last_size = md[m].size;
+                last_hot = modules[m].hot; last_cold = modules[m].cold;
+            }
+            if (!interp_only && m >= 0 && (last_hot(&cpu) || last_cold(&cpu))) native++;
             else {
-                if (getenv("MSC7_PROFILE") && m >= 0) note_interpreted(cpu.eip);
-                interpret_one(); fallback++;
+                if (profiling && m >= 0) note_interpreted(cpu.eip);
+                if (timing && !uc) { double u0 = mono_ms(); start_unicorn(); t_uc_lazy = mono_ms() - u0; }
+                fallback += interpret_one(allow_chain);
             }
         }
     }
     unmap_all();
-    if ((profiled = calloc((size_t)nmodules, sizeof *profiled))) {
+    if (profiling && (profiled = calloc((size_t)nmodules, sizeof *profiled))) {
         const char *dir = getenv("MSC7_PROFILE"); size_t k;
         for (k = 0; dir && k < nseen; k++) {
             char path[900], nm[64]; FILE *f; int m = module_at(seen_addr[k]);
@@ -1501,5 +1542,151 @@ static int run_modules(const char *program, const char *cmdline) {
         free(profiled);
     }
     if (stats) fprintf(stderr, "%s: native %llu, interpreted %llu\n", modules[me].file, native, fallback);
+    if (timing) {
+        double t_end = mono_ms();
+        fprintf(stderr, "timing(ms): prep_pe=%.2f prep_uc=%.2f lazy_uc=%.2f dllmain=%.2f compile=%.2f exec_total=%.2f\n",
+                t_prep_pe_ms, t_prep_uc_ms, t_uc_lazy, hit_entry ? (t_entry - t_exec0) : 0.0,
+                hit_entry ? (t_end - t_entry) : (t_end - t_exec0), t_end - t_exec0);
+    }
     return exited & 0xff;
 }
+
+static int run_modules(const char *program, const char *cmdline) {
+    prepare_modules(program, 0);
+    return exec_modules(cmdline, getenv("HOSTENV"));
+}
+
+#ifndef _WIN32
+static void buf_append(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n) {
+    if (*len + n > *cap) {
+        size_t nc = *cap ? *cap * 2 : 4096;
+        while (nc < *len + n) nc *= 2;
+        *buf = realloc(*buf, nc);
+        if (!*buf) die("out of memory");
+        *cap = nc;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+}
+
+/* Persistent COW fork-server worker mode (--worker / ANACHRON_WORKER=1).
+ * Parent maps/relocates/binds all PE modules and pre-initializes Unicorn ONCE, then forks a clean
+ * child per request before DllMain so per-compile cwd/HOSTENV/argv/handles are 100% isolated.
+ * Protocol (stdin -> stdout):
+ *   Parent emits: READY\n
+ *   Request:      RUN\t<cwd|->\t<hostenv_hex|->\t<out_path|->\t<err_path|->\t<cmdline>\n
+ *                 QUIT\n  (or EOF to exit cleanly)
+ *   Reply:        DONE\t<rc>\t<out_bytes>\t<err_bytes>\n<raw_out><raw_err> */
+static int run_modules_worker(const char *program) {
+    static char line[65536], full_cmd[65536];
+    int proto_fd;
+    FILE *proto_out;
+    signal(SIGPIPE, SIG_IGN);
+    prepare_modules(program, !getenv("ANACHRON_LAZY_UC"));
+    proto_fd = dup(1);
+    if (proto_fd < 0) die("dup failed");
+    fcntl(proto_fd, F_SETFD, FD_CLOEXEC);
+    proto_out = fdopen(proto_fd, "wb");
+    if (!proto_out) die("fdopen failed");
+    fputs("READY\n", proto_out);
+    fflush(proto_out);
+    while (fgets(line, sizeof line, stdin)) {
+        size_t llen = strlen(line);
+        char *f[6], *p = line;
+        int nf = 0, out_pipe[2] = {-1, -1}, err_pipe[2] = {-1, -1};
+        int cap_out, cap_err;
+        pid_t pid;
+        while (llen && (line[llen - 1] == '\n' || line[llen - 1] == '\r')) line[--llen] = 0;
+        if (!llen) continue;
+        if (!strcmp(line, "QUIT")) break;
+        f[nf++] = p;
+        while (nf < 6 && (p = strchr(p, '\t'))) { *p++ = 0; f[nf++] = p; }
+        if (nf != 6 || strcmp(f[0], "RUN") != 0) {
+            fprintf(proto_out, "ERR\tbad_request\n");
+            fflush(proto_out);
+            continue;
+        }
+        {   const char *cwd = f[1], *envhex = strcmp(f[2], "-") ? f[2] : NULL;
+            const char *out_path = f[3], *err_path = f[4], *cmdline = f[5];
+            cap_out = !strcmp(out_path, "-");
+            cap_err = !strcmp(err_path, "-");
+            if (cap_out && pipe(out_pipe) != 0) die("pipe failed");
+            if (cap_err && pipe(err_pipe) != 0) { if (cap_out) { close(out_pipe[0]); close(out_pipe[1]); } die("pipe failed"); }
+            if ((cmdline[0] == 'C' || cmdline[0] == 'c') && cmdline[1] == ':' && cmdline[2] == '\\')
+                snprintf(full_cmd, sizeof full_cmd, "%s", cmdline);
+            else
+                snprintf(full_cmd, sizeof full_cmd, "%s %s", str(MODN), cmdline);
+            fflush(NULL);
+            pid = fork();
+            if (pid < 0) {
+                if (cap_out) { close(out_pipe[0]); close(out_pipe[1]); }
+                if (cap_err) { close(err_pipe[0]); close(err_pipe[1]); }
+                fprintf(proto_out, "ERR\tfork_failed\n");
+                fflush(proto_out);
+                continue;
+            }
+            if (pid == 0) {
+                int fd;
+                signal(SIGPIPE, SIG_DFL);
+                close(proto_fd);
+                fd = open("/dev/null", O_RDONLY);
+                if (fd >= 0) { dup2(fd, 0); if (fd > 0) close(fd); }
+                if (cap_out) { dup2(out_pipe[1], 1); close(out_pipe[0]); close(out_pipe[1]); }
+                else {
+                    fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (fd < 0) _exit(252);
+                    dup2(fd, 1); if (fd > 1) close(fd);
+                }
+                if (cap_err) { dup2(err_pipe[1], 2); close(err_pipe[0]); close(err_pipe[1]); }
+                else {
+                    fd = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (fd < 0) _exit(253);
+                    dup2(fd, 2); if (fd > 2) close(fd);
+                }
+                if (cwd[0] && strcmp(cwd, "-") != 0 && chdir(cwd) != 0) _exit(251);
+                {   int rc = exec_modules(full_cmd, envhex ? envhex : getenv("HOSTENV"));
+                    fflush(NULL);
+                    _exit(rc & 0xff);
+                }
+            }
+            /* Parent: drain pipes concurrently, reap child, send framed response. */
+            if (cap_out) close(out_pipe[1]);
+            if (cap_err) close(err_pipe[1]);
+            {   uint8_t *obuf = NULL, *ebuf = NULL, tmp[8192];
+                size_t olen = 0, ocap = 0, elen = 0, ecap = 0;
+                int open_fds = (cap_out ? 1 : 0) + (cap_err ? 1 : 0);
+                int status = 0, rc;
+                while (open_fds > 0) {
+                    struct pollfd pfds[2];
+                    int np = 0, oi = -1, ei = -1, pr;
+                    if (cap_out && out_pipe[0] >= 0) { oi = np; pfds[np].fd = out_pipe[0]; pfds[np].events = POLLIN; np++; }
+                    if (cap_err && err_pipe[0] >= 0) { ei = np; pfds[np].fd = err_pipe[0]; pfds[np].events = POLLIN; np++; }
+                    pr = poll(pfds, (nfds_t)np, -1);
+                    if (pr < 0) { if (errno == EINTR) continue; break; }
+                    if (oi >= 0 && (pfds[oi].revents & (POLLIN | POLLHUP | POLLERR))) {
+                        ssize_t r = read(out_pipe[0], tmp, sizeof tmp);
+                        if (r > 0) buf_append(&obuf, &olen, &ocap, tmp, (size_t)r);
+                        else { close(out_pipe[0]); out_pipe[0] = -1; open_fds--; }
+                    }
+                    if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
+                        ssize_t r = read(err_pipe[0], tmp, sizeof tmp);
+                        if (r > 0) buf_append(&ebuf, &elen, &ecap, tmp, (size_t)r);
+                        else { close(err_pipe[0]); err_pipe[0] = -1; open_fds--; }
+                    }
+                }
+                if (out_pipe[0] >= 0) close(out_pipe[0]);
+                if (err_pipe[0] >= 0) close(err_pipe[0]);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) ;
+                rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 250);
+                fprintf(proto_out, "DONE\t%d\t%zu\t%zu\n", rc, olen, elen);
+                if (olen) fwrite(obuf, 1, olen, proto_out);
+                if (elen) fwrite(ebuf, 1, elen, proto_out);
+                fflush(proto_out);
+                free(obuf); free(ebuf);
+            }
+        }
+    }
+    fclose(proto_out);
+    return 0;
+}
+#endif

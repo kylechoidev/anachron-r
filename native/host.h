@@ -16,6 +16,7 @@ int spawn(const char *tool, const char *tail, const char *envhex);
 char *env_to_hex(const uint8_t *block, size_t n);
 size_t env_from_hex(const char *hex, uint8_t *out, size_t max);
 int run_dos16(const char *tool, const char *tail);
+int run_worker(const char *name);
 const char *find_toolset(const char *argv0, const char *folder);
 void die(const char *fmt, ...);
 #endif

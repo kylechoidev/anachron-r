@@ -16,6 +16,7 @@
 #include "util.h"
 #ifndef HOST_HELPERS_ONLY
 int run_pass(const char *name, const char *cmdline);
+int run_worker(const char *name);
 #endif
 
 #ifndef MAIN_PROGRAM
@@ -173,6 +174,14 @@ int main(int argc, char **argv) {
     toolset = getenv("TOOLSET");
     if (!toolset) toolset = find_toolset(self, "toolset");
     if (!toolset) die("set TOOLSET to the compiler directory (the one containing BIN), or put it beside this program as 'toolset'");
+#ifndef _WIN32
+    if ((argc == 2 && !strcmp(argv[1], "--worker")) ||
+        (argc == 1 && getenv("ANACHRON_WORKER") && getenv("ANACHRON_WORKER")[0] == '1')) {
+        char *abs_ts = realpath(toolset, NULL);
+        if (abs_ts) toolset = abs_ts;
+        return run_worker(MAIN_PROGRAM);
+    }
+#endif
     if (argc == 4 && !strcmp(argv[1], "--run")) {
         if (is_16bit(argv[2])) return run_dos16(argv[2], argv[3]);
         return run_pass(argv[2], argv[3]);

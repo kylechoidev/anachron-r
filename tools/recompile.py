@@ -17,7 +17,7 @@ TOOL is a name under tools/ or a path to a .json spec. A jobs folder holds one f
 file ARGS with the command line. Profiles: run with DOS16_PROFILE=dir (DOS tools) or MSC7_PROFILE=dir (Win32 tools).
 env: DOSBOX (reference for DOS tools; also needed by nothing else), UC (unpacked unicorn wheel for the target).
 Builds contain translated code of YOUR copy of the tool: do not publish them or the .deps folder."""
-import atexit, argparse, fnmatch, glob, hashlib, inspect, json, os, re, shutil, subprocess, sys, collections, tempfile, time
+import atexit, argparse, fnmatch, glob, hashlib, inspect, json, os, platform, re, shutil, subprocess, sys, collections, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT + '/recomp')
 
@@ -60,7 +60,8 @@ def imports(path):
 
 # ---------------------------------------------------------------- spec, paths
 class Tool:
-    def __init__(self, name, target='linux-x64'):
+    def __init__(self, name, target=None):
+        if target is None: target = DEFAULT_TARGET
         path = name if name.endswith('.json') else f'{ROOT}/tools/{name}.json'
         if not os.path.exists(path): die(f'no spec {path} (make one with: init)')
         self.path = os.path.abspath(path); self.spec = json.load(open(path))
@@ -78,7 +79,9 @@ class Tool:
     def profile_var(self): return 'DOS16_PROFILE' if self.kind == 'dos16' else 'MSC7_PROFILE'
 
 # ---------------------------------------------------------------- building
-TARGETS = {'linux-x64': (['gcc', '-m64'], 'manylinux2014_x86_64'), 'linux-x86': (['gcc', '-m32'], 'manylinux2014_i686'),
+DEFAULT_TARGET = 'linux-arm64' if platform.machine().lower() in ('aarch64', 'arm64') else 'linux-x64'
+TARGETS = {'linux-x64': (['gcc', '-m64'], 'manylinux2014_x86_64'), 'linux-arm64': (['gcc'], 'manylinux2014_aarch64'),
+           'linux-x86': (['gcc', '-m32'], 'manylinux2014_i686'),
            'windows-x64': (['x86_64-w64-mingw32-gcc'], 'win_amd64'), 'windows-x86': (['i686-w64-mingw32-gcc'], 'win32')}
 
 def unicorn(plat):
@@ -190,9 +193,21 @@ def build(t, install):
         compile_(f'{B}/gen/{t.prog}.cold.c', f'{B}/cold.o', ['-w', f'-Dstep_cold=step_cold_{t.prog}'])
         compile_(B + '/tables.c', B + '/tables.o')
         compile_('native/pass.c', B + '/pass.o'); compile_('native/petool.c', B + '/main.o')
-    libs = [f'{uc}/unicorn/lib/unicorn.dll'] if win else [f'{uc}/unicorn/lib/libunicorn.a', '-lpthread', '-lm']
-    sh(cc + ['-static', '-o', t.exe] + objs + libs)
-    if win: shutil.copy(libs[0], B)
+    if win:
+        libs = [f'{uc}/unicorn/lib/unicorn.dll']
+        sh(cc + ['-static', '-o', t.exe] + objs + libs)
+        shutil.copy(libs[0], B)
+    else:
+        uc_a = f'{uc}/unicorn/lib/libunicorn.a'
+        if os.path.exists(uc_a) and not os.environ.get('NO_STATIC'):
+            sh(cc + ['-static', '-o', t.exe] + objs + [uc_a, '-lpthread', '-lm'])
+        else:
+            uc_so = sorted(glob.glob(f'{uc}/unicorn/lib/libunicorn.so*'))
+            if uc_so:
+                lib_dir = os.path.dirname(uc_so[0])
+                sh(cc + ['-o', t.exe] + objs + [uc_so[0], f'-Wl,-rpath,{lib_dir}', '-lpthread', '-lm'])
+            else:
+                sh(cc + ['-o', t.exe] + objs + [uc_a, '-lpthread', '-lm'])
     print('built', t.exe)
 
 def build_modules(t, install, B, compile_):
@@ -564,7 +579,7 @@ def main():
     add('inspect', 'file'); add('imports', 'file'); add('extract', 'file', 'outdir'); add('init', 'name', 'install', 'exe')
     p = add('jobs', 'out', 'src'); p.add_argument('--match', default='*.c'); p.add_argument('--args', default='-c {file}'); p.add_argument('--with', dest='extra', action='append', default=[])
     for name, more in (('build', ()), ('run', ('jobs',)), ('aot', ('jobs',)), ('verify', ('jobs',))):
-        p = add(name, 'tool', 'install', *more); p.add_argument('--target', default='linux-x64', choices=list(TARGETS))
+        p = add(name, 'tool', 'install', *more); p.add_argument('--target', default=DEFAULT_TARGET, choices=list(TARGETS))
         if name == 'aot': p.add_argument('--rounds', type=int, default=4)
         if name == 'run': p.add_argument('--out', default=None); p.add_argument('--profile')
         if name == 'verify': p.add_argument('--keep')
@@ -596,7 +611,7 @@ def main():
             open(job + '/ARGS', 'w').write(o.args.replace('{file}', f).replace('{stem}', os.path.splitext(f)[0]) + '\n')
         print(f'{len(found)} jobs in {o.out}')
     else:
-        t = Tool(o.tool, getattr(o, 'target', 'linux-x64'))
+        t = Tool(o.tool, getattr(o, 'target', DEFAULT_TARGET))
         if o.cmd == 'build': build(t, o.install)
         elif o.cmd == 'run': sys.exit(run(t, o.install, o.jobs, o.out or t.work + '/out', o.profile) > 0)
         elif o.cmd == 'aot': aot(t, o.install, o.jobs, o.rounds)

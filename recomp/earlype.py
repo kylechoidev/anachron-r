@@ -85,7 +85,7 @@ def std_imports(path):
         while True:
             v = struct.unpack_from('<I', img, (oril or ft) + 4 * k)[0]
             if not v: break
-            name = '#%d' % (v & 0xffff) if v & 0x80000000 else bytes(img[v+2:v+66]).split(b'\0')[0].decode()
+            name = '#%d' % (v & 0xffff) if v & 0x80000000 else bytes(img[v+2:v+258]).split(b'\0')[0].decode()
             out.append((dll, ft + 4 * k, name)); k += 1
         p += 20
     return out

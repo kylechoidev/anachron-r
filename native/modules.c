@@ -2,8 +2,8 @@
  * Included by pass.c when a build defines PE_MODULES. Every module sits at the base the build lifted it for; the host
  * loads and relocates it, binds module imports to module exports, and serves the rest from api(). */
 #include "modtab.h"
-#define MAXMOD 8
-#define MAXSTUB 512
+#define MAXMOD 16
+#define MAXSTUB 768
 #define TRAMP (STUB + 4 * MAXSTUB)      /* a DllMain returns here */
 #define SEH_TRAMP (TRAMP + 4)           /* an exception handler returns here while searching */
 #define UNWIND_TRAMP (TRAMP + 8)        /* and here while unwinding */
@@ -11,7 +11,7 @@
 #define K32 0x7ff00000u                 /* handle of the DLLs the host itself stands in for */
 
 static struct { uint32_t base, size, entry, rsrc, expdir, expsize; int dll, started; } md[MAXMOD];
-static char stubs[MAXSTUB][48]; static int nstubs;
+static char stubs[MAXSTUB][64]; static int nstubs;
 static struct { uint32_t ret, val; } pend[64]; static int npend;
 
 static int me;                          /* the program this process runs; its DLLs are every module that is not an .EXE */
@@ -104,7 +104,7 @@ static uint32_t export_of(int i, const char *name, uint32_t ordinal) {
 }
 
 static uint32_t stub_for(const char *name) {
-    int k, i, pop = -1; char dec[48];
+    int k, i, pop = -1; char dec[64];
     for (i = 0; i < nhostfns; i++) if (!strcmp(hostfns[i].name, name)) pop = hostfns[i].pop;
     if (pop < 0) snprintf(dec, sizeof dec, "?%s", name);                 /* reported only if it is called */
     else snprintf(dec, sizeof dec, "_%s@%d", name, pop);
@@ -139,6 +139,25 @@ static void start_dll(int i, uint32_t ret, uint32_t val) {
     pend[npend].ret = ret; pend[npend].val = val; npend++;
     push32(&cpu, 0); push32(&cpu, 1); push32(&cpu, md[i].base); push32(&cpu, TRAMP);
     cpu.eip = md[i].entry;
+}
+static void collect_deps(int i, int *vis, int *order, int *norder) {
+    uint32_t b = md[i].base, lfa = r32(b + 0x3c), p = r32(b + lfa + 24 + 96 + 8);
+    if (!p) return;
+    for (p += b; r32(p + 12) || r32(p + 16); p += 20) {
+        int m = find_module(str(b + r32(p + 12)));
+        if (m < 0 || vis[m] || !md[m].dll || md[m].started) continue;
+        vis[m] = 1;
+        collect_deps(m, vis, order, norder);
+        if (md[m].entry) order[(*norder)++] = m;
+    }
+}
+static void start_dll_tree(int i, uint32_t ret, uint32_t val) {
+    int vis[MAXMOD] = {0}, order[MAXMOD], norder = 0, k;
+    vis[i] = 1;
+    collect_deps(i, vis, order, &norder);
+    if (md[i].dll && !md[i].started && md[i].entry) start_dll(i, ret, val);
+    else { cpu.eip = ret; cpu.g.r[0] = val; }
+    for (k = norder - 1; k >= 0; k--) start_dll(order[k], cpu.eip, 0);
 }
 
 /* The guest's memory: one first-fit allocator for the heap, VirtualAlloc and mapped views. These compilers free and
@@ -503,6 +522,154 @@ static uint16_t ctype_1252(int ch) {
     return 0x10;
 }
 
+static uint32_t wlen(uint32_t p) { uint32_t n = 0; while (p && m16(p + 2 * n)) n++; return n; }
+static void widen_to(uint32_t dst, const char *s, uint32_t cap) {
+    uint32_t j = 0;
+    if (!cap) return;
+    while (s[j] && j + 1 < cap) { w16(dst + 2 * j, (uint8_t)s[j]); j++; }
+    w16(dst + 2 * j, 0);
+}
+static void narrow_to(uint32_t src, char *dst, size_t cap) {
+    size_t j = 0;
+    while (src && j + 1 < cap && m16(src + 2 * (uint32_t)j)) { dst[j] = (char)m16(src + 2 * (uint32_t)j); j++; }
+    dst[j] = 0;
+}
+static int rsrc_name_eq(uint32_t base, uint32_t id, uint32_t want, int wide) {
+    if (want < 0x10000u) return !(id & 0x80000000u) && id == want;
+    if (!(id & 0x80000000u)) return 0;
+    {   uint32_t p = base + (id & 0x7fffffffu), len = m16(p), k;
+        p += 2;
+        for (k = 0; k < len; k++) {
+            int c1 = (int)m16(p + 2 * k), c2 = wide ? (int)m16(want + 2 * k) : (int)mem[(want + k) & MASK];
+            if (toupper(c1 & 0xff) != toupper(c2 & 0xff)) return 0;
+        }
+        return (wide ? m16(want + 2 * len) : mem[(want + len) & MASK]) == 0;
+    }
+}
+static uint32_t find_resource(int i, uint32_t name, uint32_t type, int wide) {
+    uint32_t base, dir, want[2] = {type, name}; int level;
+    if (i < 0 || !md[i].rsrc) return fail(1813, 0);
+    base = md[i].base + md[i].rsrc; dir = base;
+    for (level = 0; level < 3; level++) {
+        uint32_t cnt = (uint32_t)m16(dir + 12) + m16(dir + 14), k, found = 0;
+        for (k = 0; k < cnt; k++) {
+            uint32_t id = r32(dir + 16 + 8 * k), to = r32(dir + 20 + 8 * k);
+            if (level == 2 || rsrc_name_eq(base, id, want[level], wide)) { found = to; break; }
+        }
+        if (!found) return fail(1813, 0);
+        dir = base + (found & 0x7fffffffu);
+    }
+    return dir;                                                 /* IMAGE_RESOURCE_DATA_ENTRY VA */
+}
+static uint32_t load_string_w(int i, uint32_t id, uint32_t out, uint32_t max) {
+    uint32_t entry, p, k, n;
+    if (!(entry = find_resource(i, id / 16 + 1, 6, 1))) return 0;
+    p = md[i].base + r32(entry);
+    for (k = 0; k < id % 16; k++) p += 2 + 2 * m16(p);
+    n = m16(p);
+    if (!max) return 0;
+    if (n >= max) n = max - 1;
+    for (k = 0; k < n; k++) w16(out + 2 * k, m16(p + 2 + 2 * k));
+    w16(out + 2 * n, 0); return n;
+}
+static uint32_t format_message_w(const uint32_t *a) {
+    uint32_t flags = a[0], base, dir, k, count, text = 0, out, cap; int i = -1, m, level, wide = 1; size_t n = 0, end = 0;
+    for (m = 0; m < nmodules; m++) if (md[m].size && md[m].base == a[1]) i = m;
+    if (flags & 0x400) { text = a[1]; end = wlen(a[1]); }
+    else {
+        if (!(flags & 0x800) || i < 0 || !md[i].rsrc) return fail(317, 0);
+        base = md[i].base + md[i].rsrc; dir = base;
+        for (level = 0; level < 3; level++) {
+            uint32_t cnt = (uint32_t)m16(dir + 12) + m16(dir + 14), found = 0;
+            for (k = 0; k < cnt; k++) {
+                uint32_t id = r32(dir + 16 + 8 * k), to = r32(dir + 20 + 8 * k);
+                if (level == 0 && id != 11) continue;
+                dir = base + (to & 0x7fffffffu); found = 1; break;
+            }
+            if (!found) return fail(317, 0);
+        }
+        dir = md[i].base + r32(dir); count = r32(dir);
+        for (k = 0; k < count && !text; k++) {
+            uint32_t lo = r32(dir + 4 + 12 * k), hi = r32(dir + 8 + 12 * k), at = dir + r32(dir + 12 + 12 * k), id;
+            if (a[2] < lo || a[2] > hi) continue;
+            for (id = lo; id < a[2]; id++) at += m16(at);
+            wide = m16(at + 2) & 1; text = at + 4; end = (m16(at) - 4u) / (wide ? 2u : 1u);
+        }
+    }
+    if (!text) return fail(317, 0);
+    if (flags & 0x100) { cap = 4096; if (!(out = heap_alloc(cap * 2))) return 0; w32(a[4], out); }
+    else { out = a[4]; cap = a[5]; }
+    if (!cap) return fail(122, 0);
+#define CHW(at) (wide ? (int)m16(text + 2 * (uint32_t)(at)) : mem[(text + (uint32_t)(at)) & MASK])
+#define PUTW(c) do { if (n + 1 < cap) w16(out + 2 * (uint32_t)n++, (uint16_t)(c)); } while (0)
+    for (k = 0; k < end && CHW(k); k++) {
+        int c = CHW(k), d;
+        if (c != '%' || (flags & 0x200)) { PUTW(c); continue; }
+        d = CHW(k + 1); k++;
+        if (d == '0') break;
+        if (d == 'n') { PUTW('\r'); PUTW('\n'); }
+        else if (d >= '1' && d <= '9') {
+            int num = d - '0', numeric = 0, narrow_ins = 0; uint32_t list, v;
+            if (isdigit(CHW(k + 1))) num = num * 10 + CHW(++k) - '0';
+            if (CHW(k + 1) == '!') { for (k += 2; CHW(k) && CHW(k) != '!'; k++) { if (strchr("diuxX", CHW(k))) numeric = 1; if (CHW(k) == 'h' || CHW(k) == 'S') narrow_ins = 1; } }
+            if (!a[6]) continue;
+            list = flags & 0x2000 ? a[6] : r32(a[6]);
+            v = r32(list + 4 * (uint32_t)(num - 1));
+            if (numeric) { char t[16]; int j; snprintf(t, sizeof t, "%d", (int)v); for (j = 0; t[j]; j++) PUTW(t[j]); }
+            else if (narrow_ins) { const char *t = str(v); while (*t) PUTW((uint8_t)*t++); }
+            else { for (; m16(v); v += 2) PUTW(m16(v)); }
+        } else PUTW(d);
+    }
+    w16(out + 2 * (uint32_t)n, 0); return (uint32_t)n;
+#undef CHW
+#undef PUTW
+}
+static uint32_t get_env_var(const char *name, char *out, size_t cap) {
+    const char *e = str(ENVA); size_t n = strlen(name);
+    for (; *e; e += strlen(e) + 1) {
+        const char *v = e + n + 1; size_t j = 0;
+        while (j < n && e[j] && toupper((unsigned char)e[j]) == toupper((unsigned char)name[j])) j++;
+        if (j != n || e[n] != '=') continue;
+        if (strlen(v) >= cap) return (uint32_t)strlen(v) + 1;
+        strcpy(out, v); return (uint32_t)strlen(v);
+    }
+    return fail(203, 0);
+}
+static uint32_t expand_env(const char *src, char *dst, size_t cap) {
+    size_t n = 0;
+    while (*src) {
+        if (*src == '%') {
+            const char *end = strchr(src + 1, '%');
+            if (end && end > src + 1 && (size_t)(end - src - 1) < 128) {
+                char var[128], val[1024]; size_t vn = (size_t)(end - src - 1);
+                memcpy(var, src + 1, vn); var[vn] = 0;
+                lasterr = 0;
+                if (get_env_var(var, val, sizeof val) && lasterr == 0) {
+                    size_t vl = strlen(val);
+                    if (n + vl < cap) memcpy(dst + n, val, vl);
+                    n += vl; src = end + 1; continue;
+                }
+                lasterr = 0;
+            }
+        }
+        if (n + 1 < cap) dst[n] = *src;
+        n++; src++;
+    }
+    if (cap) dst[n < cap ? n : cap - 1] = 0;
+    return (uint32_t)n + 1;
+}
+static void fill_find_data_w(uint32_t out, uint32_t out_a) {
+    uint32_t j;
+    memcpy(mem + (out & MASK), mem + (out_a & MASK), 44);
+    for (j = 0; j < 260; j++) {
+        uint8_t ch = mem[(out_a + 44 + j) & MASK];
+        w16(out + 44 + 2 * j, ch);
+        if (!ch) break;
+    }
+    w16(out + 44 + 2 * 259, 0);
+}
+static uint64_t qpc_counter = 1000000ull;
+
 /* What Visual C++ 5 and 6 and their C run-time ask for beyond what the single-image passes did (or ask for
  * differently: they are told they run on Windows NT). 0 when the name is left to api(). */
 static int runtime_api(const char *name, const uint32_t *a, uint32_t *eax) {
@@ -536,7 +703,8 @@ static int runtime_api(const char *name, const uint32_t *a, uint32_t *eax) {
     else if (IS("VirtualFree")) *eax = virtual_free(a[0], a[1], a[2]);
     else if (IS("SetEnvironmentVariableA")) { set_env(str(a[0]), a[1] ? str(a[1]) : NULL); *eax = 1; }
     else if (IS("CreateFileMappingA")) *eax = map_create(a);
-    else if (IS("MapViewOfFile") || IS("MapViewOfFileEx")) *eax = map_view(a);
+    else if (IS("MapViewOfFile")) { uint32_t b[6] = {a[0], a[1], a[2], a[3], a[4], 0}; *eax = map_view(b); }
+    else if (IS("MapViewOfFileEx")) *eax = map_view(a);
     else if (IS("UnmapViewOfFile")) *eax = unmap_view(a[0]);
     else if (IS("CloseHandle") && a[0] - MAPH < 64) {           /* views stay valid until unmapped; the file stays open for them */
         maps[a[0] - MAPH].used = 0; if (maps[a[0] - MAPH].fd >= 0) close(maps[a[0] - MAPH].fd);
@@ -613,44 +781,258 @@ static int runtime_api(const char *name, const uint32_t *a, uint32_t *eax) {
             }
         }
         *eax = (uint32_t)n;
-    } else return 0;
+    }
+    /* Visual C++ 7.1 and 8.0 SP1 additions */
+    else if (IS("InitializeCriticalSectionAndSpinCount")) *eax = 1;
+    else if (IS("IsDebuggerPresent")) *eax = 0;
+    else if (IS("GetConsoleOutputCP") || IS("GetConsoleCP")) *eax = 1252;
+    else if (IS("GetUserDefaultUILanguage")) *eax = 0x409;
+    else if (IS("QueryPerformanceCounter")) { qpc_counter += 1000ull; w32(a[0], (uint32_t)qpc_counter); w32(a[0] + 4, (uint32_t)(qpc_counter >> 32)); *eax = 1; }
+    else if (IS("InterlockedCompareExchange")) { uint32_t old = r32(a[0]); if (old == a[2]) w32(a[0], a[1]); *eax = old; }
+    else if (IS("CreateMutexA") || IS("CreateMutexW") || IS("CreateEventA") || IS("CreateEventW") ||
+             IS("OpenEventA") || IS("OpenEventW") || IS("CreateSemaphoreW")) *eax = 0x00700000u;
+    else if (IS("ReleaseMutex") || IS("SetEvent") || IS("SetProcessWorkingSetSize") || IS("ResumeThread") ||
+             IS("LockFile") || IS("UnlockFile") || IS("LockFileEx") || IS("UnlockFileEx") ||
+             IS("Beep") || IS("SetLocalTime") || IS("UnregisterClassA") || IS("SetFileAttributesW") ||
+             IS("CryptAcquireContextA") || IS("CryptAcquireContextW") || IS("CryptReleaseContext") ||
+             IS("CryptCreateHash") || IS("CryptDestroyHash") || IS("CryptHashData")) {
+        if ((IS("CryptAcquireContextA") || IS("CryptAcquireContextW")) && a[0]) w32(a[0], 0x00710000u);
+        if (IS("CryptCreateHash") && a[4]) w32(a[4], 0x00720000u);
+        *eax = 1;
+    }
+    else if (IS("CryptGenRandom")) {
+        uint32_t k; static uint32_t rng = 0x9e3779b9u;
+        for (k = 0; k < a[1]; k++) { rng = rng * 1664525u + 1013904223u; mem[(a[2] + k) & MASK] = (uint8_t)(rng >> 16); }
+        *eax = 1;
+    }
+    else if (IS("CryptGetHashParam")) {
+        if (a[1] == 2 && a[3]) { uint32_t sz = r32(a[3]); if (a[2] && sz) memset(mem + (a[2] & MASK), 0x42, sz < 16 ? sz : 16); w32(a[3], 16); }
+        *eax = 1;
+    }
+    else if (IS("WaitForMultipleObjects")) *eax = 0;
+    else if (IS("TerminateProcess")) { exited = (int)a[1]; *eax = 1; }
+    else if (IS("ExitThread")) { exited = (int)a[0]; *eax = 0; }
+    else if (IS("IsDBCSLeadByte")) *eax = 0;
+    else if (IS("OpenFileMappingA") || IS("OpenFileMappingW")) *eax = fail(2, 0);
+    else if (IS("OpenProcess")) *eax = BAD;
+    else if (IS("DeviceIoControl")) *eax = fail(1, 0);
+    else if (IS("GetDiskFreeSpaceExA") || IS("GetDiskFreeSpaceExW")) {
+        if (a[1]) { w32(a[1], 0x80000000u); w32(a[1] + 4, 0); }
+        if (a[2]) { w32(a[2], 0); w32(a[2] + 4, 1); }
+        if (a[3]) { w32(a[3], 0x80000000u); w32(a[3] + 4, 0); }
+        *eax = 1;
+    }
+    else if (IS("GetCurrentDirectoryW")) {
+        if (a[0] < 4) *eax = 4; else { widen_to(a[1], "D:\\", a[0]); *eax = 3; }
+    }
+    else if (IS("SetCurrentDirectoryW")) *eax = 1;
+    else if (IS("GetSystemDirectoryW")) {
+        const char *sd = "C:\\WINDOWS\\SYSTEM32"; uint32_t len = (uint32_t)strlen(sd);
+        if (a[1] <= len) *eax = len + 1; else { widen_to(a[0], sd, a[1]); *eax = len; }
+    }
+    else if (IS("GetTempPathW")) { if (a[0] > 2) { widen_to(a[1], ".\\", a[0]); *eax = 2; } else *eax = 3; }
+    else if (IS("GetTempFileNameW")) {
+        char d[300], p[32], name[360], host[600]; FILE *f; uint32_t k = a[2] ? a[2] : 1; size_t dn;
+        narrow_to(a[0], d, sizeof d); narrow_to(a[1], p, sizeof p); dn = strlen(d);
+        for (;;) {
+            snprintf(name, sizeof name, "%.200s%s%.3s%X.TMP", d, dn && d[dn - 1] != '\\' && d[dn - 1] != '/' ? "\\" : "", p, (unsigned)(k & 0xffff));
+            if (a[2]) break;
+            host_path(name, host, sizeof host);
+            if ((f = fopen(host, "rb"))) { fclose(f); if (++k > 0xffff) { *eax = fail(80, 0); return 1; } continue; }
+            if (!(f = fopen(host, "wb"))) { *eax = fail(5, 0); return 1; }
+            fclose(f); break;
+        }
+        widen_to(a[3], name, 260); *eax = k;
+    }
+    else if (IS("GetStartupInfoW")) { memset(str(a[0]), 0, 68); w32(a[0], 68); *eax = 0; }
+    else if (IS("GetEnvironmentVariableW")) {
+        char nm[256], val[2048]; uint32_t r;
+        narrow_to(a[0], nm, sizeof nm); lasterr = 0;
+        r = get_env_var(nm, val, sizeof val);
+        if (!r && lasterr) *eax = 0;
+        else if (strlen(val) >= a[2]) *eax = (uint32_t)strlen(val) + 1;
+        else { widen_to(a[1], val, a[2]); *eax = (uint32_t)strlen(val); }
+    }
+    else if (IS("SetEnvironmentVariableW")) {
+        char nm[256], val[2048]; narrow_to(a[0], nm, sizeof nm);
+        if (a[1]) narrow_to(a[1], val, sizeof val);
+        set_env(nm, a[1] ? val : NULL); *eax = 1;
+    }
+    else if (IS("ExpandEnvironmentStringsA")) {
+        char buf[1024]; uint32_t need = expand_env(str(a[0]), buf, sizeof buf);
+        if (a[1] && a[2] >= need) strcpy(str(a[1]), buf);
+        *eax = need;
+    }
+    else if (IS("ExpandEnvironmentStringsW")) {
+        char src[1024], buf[1024]; uint32_t need;
+        narrow_to(a[0], src, sizeof src); need = expand_env(src, buf, sizeof buf);
+        if (a[1] && a[2] >= need) widen_to(a[1], buf, a[2]);
+        *eax = need;
+    }
+    else if (IS("GetFullPathNameW")) {
+        char s[700], full[700], *p, *last; size_t len;
+        narrow_to(a[0], s, sizeof s);
+        if (s[0] && s[1] == ':') snprintf(full, sizeof full, "%s", s);
+        else snprintf(full, sizeof full, "D:%s%s", s[0] == '\\' || s[0] == '/' ? "" : "\\", s);
+        for (p = full; *p; p++) if (*p == '/') *p = '\\';
+        len = strlen(full);
+        if (len >= a[1]) *eax = (uint32_t)len + 1;
+        else {
+            widen_to(a[2], full, a[1]);
+            if (a[3]) { last = strrchr(full, '\\'); w32(a[3], last && last[1] ? a[2] + 2u * (uint32_t)(last + 1 - full) : 0); }
+            *eax = (uint32_t)len;
+        }
+    }
+    else if (IS("GetShortPathNameW") || IS("GetLongPathNameW")) {
+        uint32_t len = wlen(a[0]);
+        if (len >= a[2]) *eax = len + 1;
+        else { uint32_t k; for (k = 0; k <= len; k++) w16(a[1] + 2 * k, m16(a[0] + 2 * k)); *eax = len; }
+    }
+    else if (IS("GetDriveTypeW")) { int dl = toupper((int)(a[0] ? m16(a[0]) : 0) & 0xff); *eax = (dl == 'C' || dl == 'D') ? 3 : 1; }
+    else if (IS("_getdrives")) *eax = 0xc;
+    else if (IS("GetComputerNameA")) { if (a[1] && r32(a[1]) >= 6) { strcpy(str(a[0]), "AESIR"); w32(a[1], 5); *eax = 1; } else { if (a[1]) w32(a[1], 6); *eax = fail(111, 0); } }
+    else if (IS("GetComputerNameW")) { if (a[1] && r32(a[1]) >= 6) { widen_to(a[0], "AESIR", r32(a[1])); w32(a[1], 5); *eax = 1; } else { if (a[1]) w32(a[1], 6); *eax = fail(111, 0); } }
+    else if (IS("GetFileAttributesExW")) {
+        char s[700], hp[700]; struct stat st; narrow_to(a[0], s, sizeof s); host_path(s, hp, sizeof hp);
+        if (stat(hp, &st)) *eax = fail(2, 0);
+        else {
+            memset(str(a[2]), 0, 36);
+            w32(a[2], S_ISDIR(st.st_mode) ? 0x10 : 0x20);
+            filetime(a[2] + 4, st.st_mtime); filetime(a[2] + 12, st.st_mtime); filetime(a[2] + 20, st.st_mtime);
+            w32(a[2] + 28, (uint32_t)((uint64_t)st.st_size >> 32)); w32(a[2] + 32, (uint32_t)st.st_size);
+            *eax = 1;
+        }
+    }
+    else if (IS("CreateDirectoryA") || IS("CreateDirectoryW")) {
+        char s[700], hp[700]; if (IS("CreateDirectoryW")) narrow_to(a[0], s, sizeof s); else snprintf(s, sizeof s, "%s", str(a[0]));
+        host_path(s, hp, sizeof hp); *eax = mkdir(hp, 0755) ? fail(errno == EEXIST ? 183 : 3, 0) : 1;
+    }
+    else if (IS("RemoveDirectoryA") || IS("RemoveDirectoryW")) {
+        char s[700], hp[700]; if (IS("RemoveDirectoryW")) narrow_to(a[0], s, sizeof s); else snprintf(s, sizeof s, "%s", str(a[0]));
+        host_path(s, hp, sizeof hp); *eax = rmdir(hp) ? fail(2, 0) : 1;
+    }
+    else if (IS("DeleteFileW")) {
+        char s[700], hp[700]; narrow_to(a[0], s, sizeof s); host_path(s, hp, sizeof hp);
+        *eax = getenv("KEEP") ? 1 : (unlink(hp) ? fail(2, 0) : 1);
+    }
+    else if (IS("CopyFileW")) { char s1[700], s2[700]; narrow_to(a[0], s1, sizeof s1); narrow_to(a[1], s2, sizeof s2); *eax = copy_file(s1, s2, a[2]); }
+    else if (IS("MoveFileW")) {
+        char s1[700], s2[700], h1[700], h2[700]; narrow_to(a[0], s1, sizeof s1); narrow_to(a[1], s2, sizeof s2);
+        host_path(s1, h1, sizeof h1); host_path(s2, h2, sizeof h2); *eax = rename(h1, h2) ? fail(2, 0) : 1;
+    }
+    else if (IS("FindFirstFileW")) {
+        char s[700], hp[700], *slash; uint32_t h, tmp_a = 0x1fc000u;
+        narrow_to(a[0], s, sizeof s); host_path(s, hp, sizeof hp);
+        h = newh(-1); slash = strrchr(hp, '/');
+        if (!slash) { files[h] = 0; *eax = fail(2, BAD); return 1; }
+        *slash = 0; snprintf(finds[h].dir, sizeof finds[h].dir, "%s", hp); snprintf(finds[h].pat, sizeof finds[h].pat, "%s", slash + 1);
+        finds[h].d = opendir(hp);
+        if (!finds[h].d || !find_next(h, tmp_a)) { if (finds[h].d) closedir(finds[h].d); finds[h].d = NULL; files[h] = 0; *eax = fail(2, BAD); return 1; }
+        fill_find_data_w(a[1], tmp_a); *eax = h;
+    }
+    else if (IS("FindNextFileW")) {
+        uint32_t tmp_a = 0x1fc000u;
+        if (!find_next(a[0], tmp_a)) *eax = 0;
+        else { fill_find_data_w(a[1], tmp_a); *eax = 1; }
+    }
+    else if (IS("CreateFileMappingW")) { *eax = map_create(a); }
+    else if (IS("LocalFileTimeToFileTime")) { memcpy(mem + (a[1] & MASK), mem + (a[0] & MASK), 8); *eax = 1; }
+    else if (IS("FormatMessageW")) *eax = format_message_w(a);
+    else if (IS("lstrlenW")) *eax = wlen(a[0]);
+    else if (IS("lstrcmpiW")) {
+        uint32_t p1 = a[0], p2 = a[1]; int c1, c2;
+        do { c1 = tolower((int)m16(p1) & 0xff); c2 = tolower((int)m16(p2) & 0xff); p1 += 2; p2 += 2; } while (c1 && c1 == c2);
+        *eax = (uint32_t)(c1 - c2);
+    }
+    else if (IS("lstrcpynA")) {
+        uint32_t k = 0;
+        if (a[2]) {
+            while (k + 1 < a[2] && mem[(a[1] + k) & MASK]) { mem[(a[0] + k) & MASK] = mem[(a[1] + k) & MASK]; k++; }
+            mem[(a[0] + k) & MASK] = 0;
+        }
+        *eax = a[0];
+    }
+    else if (IS("WriteConsoleA") || IS("WriteConsoleW")) {
+        int fd = fd_of(a[0]); uint32_t k;
+        if (fd < 0) *eax = fail(6, 0);
+        else {
+            if (IS("WriteConsoleA")) { ssize_t w = write(fd, str(a[1]), a[2]); (void)w; }
+            else for (k = 0; k < a[2]; k++) { char ch = (char)m16(a[1] + 2 * k); ssize_t w = write(fd, &ch, 1); (void)w; }
+            if (a[3]) w32(a[3], a[2]);
+            *eax = 1;
+        }
+    }
+    else if (IS("RegOpenKeyExW") || IS("RegQueryValueExW")) *eax = 2;
+    else if (IS("SHGetFolderPathW")) *eax = 0x80004005u;
+    else return 0;
 #undef IS
     return 1;
 }
 
 /* the calls that are about modules; 0 when the name is an ordinary one */
 static int module_api(const char *name, uint32_t sp, uint32_t ret) {
-    uint32_t a0 = r32(sp + 4), a1 = r32(sp + 8), a2 = r32(sp + 12), eax; int i;
+    uint32_t a0 = r32(sp + 4), a1 = r32(sp + 8), a2 = r32(sp + 12), a3 = r32(sp + 16), eax; int i;
+    char wbuf[700];
 #define IS(s) (!strncmp(name, "_" s "@", sizeof s + 1))
-    if (IS("LoadLibraryA") || IS("GetModuleHandleA")) {
-        const char *s = a0 ? str(a0) : NULL, *b = s ? base_name(s) : NULL;
+    if (IS("LoadLibraryA") || IS("LoadLibraryW") || IS("LoadLibraryExA") || IS("LoadLibraryExW") ||
+        IS("GetModuleHandleA") || IS("GetModuleHandleW")) {
+        int wide = IS("LoadLibraryW") || IS("LoadLibraryExW") || IS("GetModuleHandleW");
+        int is_load = IS("LoadLibraryA") || IS("LoadLibraryW") || IS("LoadLibraryExA") || IS("LoadLibraryExW");
+        int is_ex = IS("LoadLibraryExA") || IS("LoadLibraryExW");
+        int is_mh = IS("GetModuleHandleA") || IS("GetModuleHandleW");
+        const char *s = NULL, *b = NULL;
+        if (a0) { if (wide) { narrow_to(a0, wbuf, sizeof wbuf); s = wbuf; } else s = str(a0); b = base_name(s); }
         i = s ? find_module(s) : me;
         if (i >= 0) eax = md[i].base;
-        else if (IS("GetModuleHandleA") && toupper((unsigned char)b[0]) == 'K') eax = K32;
-        else if (b && (!strncasecmp(b, "ole32", 5) || !strncasecmp(b, "user32", 6))) eax = K32;   /* LoadStringA */
+        else if (is_mh && b && toupper((unsigned char)b[0]) == 'K') eax = K32;
+        else if (b && (!strncasecmp(b, "ole32", 5) || !strncasecmp(b, "user32", 6) || !strncasecmp(b, "advapi32", 8) || !strncasecmp(b, "kernel32", 8))) eax = K32;
         else { eax = 0; lasterr = 126; }
-        cpu.g.r[4] = sp + 8;
-        if (IS("LoadLibraryA") && i >= 0 && md[i].dll && !md[i].started && md[i].entry) { start_dll(i, ret, eax); return 1; }
+        cpu.g.r[4] = sp + (is_ex ? 16u : 8u);
+        if (is_load && i >= 0 && md[i].dll && !md[i].started && md[i].entry && !(is_ex && (a2 & 2u))) { start_dll_tree(i, ret, eax); return 1; }
     } else if (IS("GetProcAddress")) {
         i = module_of_handle(a0);
         if (a0 == K32) { int k; eax = 0; for (k = 0; k < nhostfns; k++) if (!strcmp(hostfns[k].name, str(a1))) eax = stub_for(str(a1)); }
         else eax = i < 0 ? 0 : export_of(i, a1 >> 16 ? str(a1) : NULL, a1);
         if (!eax) lasterr = 127;
         cpu.g.r[4] = sp + 12;
-    } else if (IS("GetModuleFileNameA")) {
-        char full[200]; size_t n;
+    } else if (IS("GetModuleFileNameA") || IS("GetModuleFileNameW")) {
+        char full[260]; size_t n;
+        int wide = IS("GetModuleFileNameW");
         if ((i = module_of_handle(a0)) < 0) { eax = 0; lasterr = 126; }
         else {
             snprintf(full, sizeof full, "C:\\%s", modules[i].file);
             { char *q; for (q = full; *q; q++) if (*q == '/') *q = '\\'; }
             n = strlen(full);
-            if (n >= a2) { if (a2) { memcpy(str(a1), full, a2 - 1); mem[(a1 + a2 - 1) & MASK] = 0; } eax = a2; }
-            else { memcpy(str(a1), full, n + 1); eax = (uint32_t)n; }
+            if (n >= a2) {
+                if (a2) {
+                    if (wide) { widen_to(a1, full, a2); }
+                    else { memcpy(str(a1), full, a2 - 1); mem[(a1 + a2 - 1) & MASK] = 0; }
+                }
+                eax = a2;
+            } else {
+                if (wide) widen_to(a1, full, a2); else memcpy(str(a1), full, n + 1);
+                eax = (uint32_t)n;
+            }
         }
         cpu.g.r[4] = sp + 16;
     } else if (IS("LoadStringA")) {                             /* strings come from the module asked about */
         if ((i = module_of_handle(a0)) < 0) return 0;
         image_base = md[i].base; rsrc_rva = md[i].rsrc; return 0;
+    } else if (IS("LoadStringW")) {
+        i = module_of_handle(a0);
+        eax = i < 0 ? fail(1814, 0) : load_string_w(i, a1, a2, a3);
+        cpu.g.r[4] = sp + 20;
+    } else if (IS("FindResourceA") || IS("FindResourceW")) {
+        i = module_of_handle(a0);
+        eax = i < 0 ? fail(1813, 0) : find_resource(i, a1, a2, IS("FindResourceW"));
+        cpu.g.r[4] = sp + 16;
+    } else if (IS("LoadResource")) {
+        i = module_of_handle(a0);
+        eax = (i < 0 || !a1) ? fail(6, 0) : md[i].base + r32(a1);
+        cpu.g.r[4] = sp + 12;
+    } else if (IS("SizeofResource")) {
+        eax = a1 ? r32(a1 + 4) : fail(6, 0);
+        cpu.g.r[4] = sp + 12;
     } else return 0;
 #undef IS
     cpu.g.r[0] = eax; cpu.eip = ret; return 1;
@@ -734,14 +1116,22 @@ static int run_modules(const char *program, const char *cmdline) {
     snprintf(str(MODN), 0x1000, "C:\\%s", modules[me].file);
     { char *q; for (q = str(MODN); *q; q++) if (*q == '/') *q = '\\'; }
     w32(TEB, BAD); w32(TEB + 0x18, TEB); w32(TEB + 4, STACK); w32(TEB + 8, STACK - 0x100000);
+    /* Initialize static TLS (data directory 9) for the main EXE so fs:[0x2c] works (VC7.1/VC8 cl.exe). */
+    {   uint32_t b = md[me].base, lfa = r32(b + 0x3c), tls_rva = r32(b + lfa + 24 + 96 + 8 * 9);
+        if (tls_rva) {
+            uint32_t dir = b + tls_rva, tstart = r32(dir), tend = r32(dir + 4), tidx = r32(dir + 8), zfill = r32(dir + 16);
+            uint32_t raw = tend > tstart ? tend - tstart : 0, sz = raw + zfill;
+            uint32_t blk = take((sz ? sz + 15u : 16u) & ~15u, 16), arr = take(16, 4);
+            if (raw && tstart >= b && tend <= b + md[me].size) memcpy(mem + blk, mem + tstart, raw);
+            if (tidx) w32(tidx, 0);
+            w32(arr, blk);
+            w32(TEB + 0x2c, arr);
+        }
+    }
     files[1] = 1; files[2] = 2; files[3] = 3;
     cpu.g.r[4] = STACK - 16; cpu.eip = md[me].entry; cpu.flags = 0x202;
-    /* the DLLs the program imports statically start first: pushed in reverse, so the last module listed (the C
-       run-time) runs first. A module marked dll but loaded by name starts at its LoadLibrary. */
-    {   int need[MAXMOD] = {0}; uint32_t b = md[me].base, p = r32(b + r32(b + 0x3c) + 24 + 96 + 8);
-        for (p += b; r32(p + 12) || r32(p + 16); p += 20) { int m = find_module(str(b + r32(p + 12))); if (m >= 0 && m != me) need[m] = 1; }
-        for (i = 0; i < nmodules; i++) if (need[i] && md[i].entry) start_dll(i, cpu.eip, 0);
-    }
+    /* Start the main EXE's static DLL imports and their transitive dependencies (last started runs first). */
+    start_dll_tree(me, cpu.eip, 0);
     while (exited < 0) {
         if (cpu.eip >= STUB) {
             uint32_t sp = cpu.g.r[4], ret, pop; const char *fn, *at; int k;

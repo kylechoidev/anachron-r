@@ -70,6 +70,18 @@ compared there.
 | NMAKE | | Left out | | |
 | BSCMAKE, MIDL | | Not started: no build has needed them | | |
 
+## Microsoft Visual C++ 7.1
+
+| Part | Program | Status | Checked | Windows |
+|---|---|---|---|---|
+| CL, C1, C1XX, C2 | `ms-vc-7.1-r` | Prototype | Smoke tests only | not built |
+
+## Microsoft Visual C++ 8.0 SP1
+
+| Part | Program | Status | Checked | Windows |
+|---|---|---|---|---|
+| CL, C1, C1XX, C2, CLUI | `ms-vc-8.0-sp1-r` | Prototype | Smoke tests only | not built |
+
 ## Borland C++
 
 | Part | Program | Status | Checked | Windows |
